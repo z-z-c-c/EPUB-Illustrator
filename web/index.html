@@ -1,0 +1,267 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>小说插图</title>
+  <link rel="stylesheet" href="/style.css">
+  <script defer src="/wardrobe.js"></script>
+  <script defer src="/app.js"></script>
+</head>
+<body>
+  <header class="masthead">
+    <div class="brand"><span class="brand-icon" aria-hidden="true">图</span><strong>小说插图</strong></div>
+    <div class="project-picker">
+      <label class="project-label">项目 <select id="projects"><option value="">新项目</option></select></label>
+      <button id="edit-project" type="button" disabled>编辑项目</button>
+    </div>
+  </header>
+  <dialog id="project-dialog" class="panel" aria-labelledby="project-dialog-title">
+    <form id="project-editor">
+      <h2 id="project-dialog-title">编辑项目</h2>
+      <p id="project-dialog-meta" class="hint"></p>
+      <p id="project-busy" class="hint" hidden>项目正在运行。任务结束、暂停或取消后可以编辑。</p>
+      <fieldset id="project-editor-fields">
+        <div class="project-editor-section" id="project-settings">
+          <label>项目名称<input id="project-name" type="text" maxlength="60" placeholder="留空使用项目短编号"></label>
+          <label>ComfyUI API 工作流<input id="project-workflow" type="file" accept=".json,application/json"></label>
+          <p id="project-workflow-status" class="hint" role="status"></p>
+          <details class="project-editor-section">
+            <summary>诊断</summary>
+            <label><input id="log-raw-scene-responses" type="checkbox"> 记录模型原始回复</label>
+            <p class="hint">默认记录失败摘要。开启后，每次写词回复都会保存在本项目的本地日志里。</p>
+            <div class="card-actions">
+              <button id="save-project-diagnostics" type="submit">保存诊断设置</button>
+              <a id="scene-errors-log" class="button" hidden>下载失败摘要</a>
+              <a id="scene-responses-log" class="button" hidden>下载原始回复</a>
+            </div>
+          </details>
+          <div class="card-actions">
+            <button id="save-project-name" class="primary" type="submit">保存名称</button>
+            <button id="save-project-workflow" type="submit" disabled>保存工作流</button>
+            <button id="close-project-editor" type="button">关闭</button>
+            <button id="ask-delete-project" class="danger-text" type="button">删除项目</button>
+          </div>
+        </div>
+        <div class="project-editor-section" id="project-delete-confirm" hidden>
+          <h3>删除这个项目？</h3>
+          <p>此项目的 EPUB 副本、角色卡、候选图和项目内的导出文件会被永久删除。你原先导入的文件和已经下载的副本会保留。</p>
+          <div class="card-actions">
+            <button id="back-project-editor" type="button">返回</button>
+            <button id="confirm-delete-project" class="danger" type="button">确认删除</button>
+          </div>
+        </div>
+      </fieldset>
+      <p id="project-editor-feedback" class="hint" role="status"></p>
+    </form>
+  </dialog>
+  <template id="prompt-fields">
+      <label>提示词格式<select name="prompt_format">
+        <option value="danbooru" selected>Danbooru 风格</option>
+        <option value="alignment">高质量图文对齐</option>
+        <option value="structured">结构化摘要</option>
+      </select></label>
+      <div class="field-row">
+        <label>撰写提示词并发<select name="prompt_concurrency_mode">
+          <option value="auto" selected>自动</option>
+          <option value="manual">手动</option>
+        </select></label>
+        <label hidden>并发数量<input name="prompt_concurrency" type="number" min="1" max="256" step="1" value="50" required disabled></label>
+      </div>
+      <label class="plot-replacement"><input name="replace_plot_clothing" type="checkbox" checked> 自动用剧情道具替换冲突服装</label>
+      <details open>
+        <summary>固定前后缀</summary>
+        <div class="advanced">
+          <div class="field-row">
+            <label>正向前缀<textarea name="positive_prefix" rows="2">anime-style illustration.best quality,</textarea></label>
+            <label>正向后缀<textarea name="positive_suffix" rows="2"></textarea></label>
+          </div>
+          <div class="field-row">
+            <label>负向前缀<textarea name="negative_prefix" rows="2"></textarea></label>
+            <label>负向后缀<textarea name="negative_suffix" rows="2"></textarea></label>
+          </div>
+        </div>
+      </details>
+      <div class="prompt-fields">
+        <label>场景提示词 Skill <span class="muted">可选 · SKILL.md</span>
+          <input name="prompt_skill_file" type="file" accept=".md,text/markdown">
+        </label>
+        <label hidden><input name="clear_prompt_skill" type="checkbox"> 移除已保存的 Skill</label>
+        <p class="hint" data-prompt-skill-status role="status"></p>
+      </div>
+  </template>
+  <dialog id="prompt-dialog" class="panel" aria-labelledby="prompt-dialog-title">
+    <form id="prompt-settings-form" class="form-section">
+      <h2 id="prompt-dialog-title">提示词设置</h2>
+      <div id="project-prompt-fields" class="prompt-fields"></div>
+      <p class="hint">前后缀用于后续出图。剧情道具替换设置用于新提交的候选图。更改格式后，重绘时会重新生成提示词。更改 Skill 后，重绘时会更新由 AI 生成的提示词。</p>
+      <div class="card-actions">
+        <button type="submit" class="primary">保存提示词设置</button>
+        <button id="close-prompt-settings" type="button">关闭</button>
+      </div>
+      <p id="prompt-settings-feedback" class="hint" role="status"></p>
+    </form>
+  </dialog>
+  <dialog id="merge-dialog" class="panel" aria-labelledby="merge-dialog-title">
+    <form id="merge-form" class="form-section">
+      <h2 id="merge-dialog-title">合并角色</h2>
+      <label>要并入的角色<select id="merge-source" required></select></label>
+      <label>要保留的角色<select id="merge-target" required></select></label>
+      <p class="hint">相关场景改用保留角色的外貌和衣柜。原称谓与外貌依据会并入，已生成图片可在全书插图页查看。</p>
+      <div class="card-actions">
+        <button type="submit" class="primary">确认合并</button>
+        <button id="close-merge" type="button">取消</button>
+      </div>
+      <p id="merge-feedback" class="hint" role="status"></p>
+    </form>
+  </dialog>
+  <main>
+    <div id="notice" class="notice" role="status" hidden></div>
+    <section id="import-panel" class="hero panel">
+      <div>
+        <p class="eyebrow">EPUB / TXT · COMFYUI</p>
+        <h1>给小说配上插图</h1>
+        <p>导入小说、检查角色卡，批量出图后自动导出带图 EPUB。</p>
+      </div>
+      <label class="button primary upload">导入小说 <input id="book" type="file" accept=".epub,.txt,application/epub+zip,text/plain"></label>
+    </section>
+
+    <section id="project-panel" class="project-heading" hidden>
+      <div><div class="eyebrow" id="book-meta"></div><h1 id="project-title">插图项目</h1>
+        <p id="project-status" class="project-status" role="status"></p>
+      </div>
+      <div class="card-actions">
+        <button id="edit-prompt-settings" type="button" hidden>提示词设置</button>
+        <a id="download" class="button primary" hidden>下载带图 EPUB</a>
+      </div>
+    </section>
+    <section id="setup" hidden>
+      <form id="settings" class="columns" novalidate>
+        <div class="panel form-section">
+          <h2>插图设置</h2>
+          <details id="chapter-preview" hidden>
+            <summary id="chapter-preview-summary"></summary>
+            <p id="chapter-preview-hint" class="hint" hidden>未识别到标准章标题，TXT 已按一章导入。可用「全书固定张数」设置插图数量。</p>
+            <ol id="chapter-preview-titles"></ol>
+          </details>
+          <div class="field-row">
+            <label>插图密度<select name="mode">
+              <option value="book">全书固定张数</option>
+              <option value="chapter">每章固定张数</option>
+              <option value="group">每几章固定张数</option>
+            </select></label>
+            <label id="group-control" hidden>每几章<input name="group_size" type="number" min="1" max="200" value="3" required></label>
+            <label><span id="target-label">全书插图张数</span><input name="target" type="number" min="1" max="1000" value="12" required></label>
+          </div>
+          <label>每幕生成几张候选<input name="candidate_count" type="number" min="1" max="16" value="1" required></label>
+          <div id="initial-prompt-fields" class="prompt-fields"></div>
+          <label>选场景和画面要求<textarea name="preferences" rows="4" placeholder="请注明世界观、时代和技术水平，也可补充选幕和画面偏好。例如：前工业奇幻背景，旅馆用木框窗，城市用石板路，照明用油灯。"></textarea></label>
+          <label>提示词指南 <span class="muted">可选 · MD / TXT</span><input id="guide" type="file" accept=".md,.txt,text/plain,text/markdown"></label>
+          <p id="guide-label" class="hint">可用指南补充提示词要求。</p>
+        </div>
+        <div class="panel form-section">
+          <h2>模型连接</h2>
+          <label>文本 API 地址<input name="api_url" type="url" placeholder="https://api.openai.com/v1" required></label>
+          <div class="field-row">
+            <label>文本模型 ID<input name="api_model" type="text" placeholder="服务商提供的 model ID" required></label>
+            <label>API Key <span class="muted">按需填写</span><input id="initial-key" type="password" autocomplete="off" spellcheck="false"></label>
+          </div>
+          <div class="field-row context-budget">
+            <label>模型上下文上限（token）<input name="context_window" type="number" min="1" step="1" value="1000000" required></label>
+            <label>每个汉字估算 token 数<input name="tokens_per_han_char" type="number" min="0" step="any" value="2" required></label>
+            <label>分析分割阈值（%）<input name="context_split_percent" type="number" min="1" max="100" step="1" value="75" required></label>
+          </div>
+          <p class="hint">分析请求超过设定的上下文比例时分批，预算包含正文、段落编号和指令。</p>
+          <label>本地 ComfyUI 地址<input name="comfy_url" type="url" value="http://127.0.0.1:8188" required></label>
+          <label>ComfyUI API 工作流<input id="workflow" type="file" accept=".json,application/json"></label>
+          <p id="workflow-label" class="hint">出图前请上传 ComfyUI 导出的 API 格式 JSON。</p>
+          <p class="hint">文本 API 会读取正文和提示词指南。ComfyUI 在本地绘图。</p>
+          <button id="start-job" type="submit" class="primary">分析小说</button>
+          <p id="start-feedback" class="hint start-feedback" role="status"></p>
+        </div>
+      </form>
+    </section>
+
+    <section id="job" class="panel job" hidden>
+      <div><h2 id="job-title"></h2><p id="job-message" role="status"></p></div>
+      <progress id="job-progress" aria-label="批量任务正在处理" hidden></progress>
+      <p id="job-count" class="hint"></p>
+      <p id="job-connection" class="hint" role="status" hidden></p>
+      <form id="resume-form" hidden>
+        <div class="field-row">
+          <label>API Key <span class="muted">按需重新填写</span><input id="resume-key" type="password" autocomplete="off" spellcheck="false"></label>
+          <label>文本 API 地址<input id="resume-url" type="url" required></label>
+          <label>文本模型 ID<input id="resume-model" type="text" required></label>
+          <label>本地 ComfyUI 地址<input id="resume-comfy" type="url" required></label>
+        </div>
+        <div id="resume-budget" class="field-row context-budget" hidden>
+          <label>模型上下文上限（token）<input id="resume-context-window" type="number" min="1" step="1" value="1000000" required></label>
+          <label>每个汉字估算 token 数<input id="resume-tokens-per-han-char" type="number" min="0" step="any" value="2" required></label>
+          <label>分析分割阈值（%）<input id="resume-context-split-percent" type="number" min="1" max="100" step="1" value="75" required></label>
+        </div>
+        <div class="field-row">
+          <label>撰写提示词并发<select name="prompt_concurrency_mode">
+            <option value="auto" selected>自动</option>
+            <option value="manual">手动</option>
+          </select></label>
+          <label hidden>并发数量<input name="prompt_concurrency" type="number" min="1" max="256" step="1" value="50" required disabled></label>
+        </div>
+        <button id="resume-job" type="submit" class="primary">继续未完成的任务</button>
+      </form>
+      <div id="job-actions" class="job-actions" hidden>
+        <button id="pause-to-edit" type="button" hidden>暂停并修改角色卡</button>
+        <button id="edit-paused-cards" type="button" hidden>修改角色卡</button>
+        <button id="new-task" type="button" class="primary" hidden>开始新任务</button>
+        <button id="cancel-job" type="button" hidden>取消任务</button>
+        <button id="resume-canceled" type="button" hidden>从已保存进度继续</button>
+      </div>
+    </section>
+
+    <section id="card-review" hidden>
+      <div class="review-heading">
+        <div><h2>检查角色卡</h2><p id="card-review-summary" class="hint"></p></div>
+        <button id="merge-review-cards" type="button" hidden>合并角色</button>
+      </div>
+      <form id="card-form">
+        <fieldset id="card-fields" aria-label="编辑角色卡">
+          <div id="card-editors"></div>
+          <div class="card-submit panel">
+            <label id="card-key-field">API Key <span class="muted">按需填写</span><input id="card-key" type="password" autocomplete="off" spellcheck="false"></label>
+            <div class="card-actions">
+              <button id="save-cards" type="submit" hidden>保存角色卡</button>
+              <button id="generate" type="submit" class="primary">开始出图并自动导出</button>
+            </div>
+            <p id="card-feedback" class="hint" role="status"></p>
+          </div>
+        </fieldset>
+      </form>
+    </section>
+
+    <section id="review" hidden>
+      <div class="review-heading">
+        <div><h2>全书插图</h2><p id="review-meta" class="hint"></p></div>
+        <div class="card-actions">
+          <button id="merge-ready-cards" type="button" hidden>合并角色</button>
+          <button id="export" type="button">导出当前选图</button>
+        </div>
+      </div>
+      <details id="cards-panel" class="panel cards-panel" hidden><summary>角色卡</summary><div id="cards"></div></details>
+      <div class="toolbar panel">
+        <label>筛选 <select id="scene-filter"><option value="all">全部场景</option><option value="redrawn" hidden>本次重绘的场景</option><option value="selected">已选图片</option><option value="unselected">未选或失败</option><option value="skipped">已跳过</option></select></label>
+        <label>每幕追加 <input id="rerender-count" type="number" min="1" max="16" value="1"></label>
+        <label>文本 API Key <input id="review-key" type="password" autocomplete="off" spellcheck="false" placeholder="按需填写"></label>
+        <button id="rerender" class="primary" type="button" disabled>重绘勾选场景</button>
+      </div>
+      <div id="scenes" class="scenes"></div>
+      <div class="toolbar panel review-footer">
+        <button id="rerender-bottom" class="primary" type="button" disabled>重绘勾选场景</button>
+        <a id="download-bottom" class="button primary" hidden>下载带图 EPUB</a>
+      </div>
+    </section>
+  </main>
+  <dialog id="candidate-preview" aria-label="候选图预览">
+    <img id="candidate-preview-image" alt="">
+    <button id="close-candidate-preview" type="button" autofocus>关闭</button>
+  </dialog>
+</body>
+</html>
