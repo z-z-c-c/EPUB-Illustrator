@@ -98,6 +98,40 @@ function readPromptConcurrency(form) {
   return settings;
 }
 
+const contextUnits = { M: 1_000_000, K: 1_000 };
+
+function showContextWindow(form, tokens, unit) {
+  const { context_amount: amount, context_unit: select } = form.elements;
+  select.value = unit;
+  amount.dataset.unit = unit;
+  amount.min = String(1 / contextUnits[unit]);
+  amount.value = Number.isFinite(tokens) ? String(tokens / contextUnits[unit]) : '';
+}
+
+function readContextWindow(form) {
+  const { context_amount: amount, context_unit: select } = form.elements;
+  const scale = contextUnits[select.value];
+  const tokens = Math.round(amount.valueAsNumber * scale);
+  if (!Number.isSafeInteger(tokens) || tokens < 1 || tokens / scale !== amount.valueAsNumber) {
+    throw new Error('上下文上限须大于零，M 最多保留 6 位小数，K 最多保留 3 位小数。');
+  }
+  return { context_window: tokens, context_window_unit: select.value };
+}
+
+for (const form of [settingsForm, $('resume-form')]) {
+  const { context_amount: amount, context_unit: select } = form.elements;
+  select.addEventListener('change', () => {
+    const previous = amount.dataset.unit;
+    const tokens = Math.round(amount.valueAsNumber * contextUnits[previous]);
+    if (amount.value && tokens / contextUnits[previous] !== amount.valueAsNumber) {
+      select.value = previous;
+      notice('请先将上限填写到整数 token 精度，再切换单位。', true);
+      return;
+    }
+    showContextWindow(form, tokens, select.value);
+  });
+}
+
 function setup(state) {
   const fields = settingsForm.elements;
   settingsForm.reset();
@@ -106,11 +140,14 @@ function setup(state) {
     if (field?.type === 'checkbox') field.checked = value;
     else if (field && field.type !== 'file') field.value = value;
   }
+  showContextWindow(settingsForm, state.settings.context_window, state.settings.context_window_unit);
   syncPromptConcurrency(settingsForm);
   $('initial-key').value = keys.get(state.id) || '';
-  $('guide-label').textContent = '可用指南补充提示词要求。';
+  const source = { defaults: '已沿用上次分析时的设置。', project: '已沿用原项目设置。' };
+  $('defaults-status').textContent = (source[state.settings_source] || '') +
+    '点击「分析小说」并通过校验后，自动记住设置和上传文件。API Key 和诊断开关不沿用。';
+  for (const field of ['guide', 'workflow']) showSetupFile(field, state.settings);
   resetPromptSkill(settingsForm, state.settings.prompt_skill);
-  $('workflow-label').textContent = workflowHint(state);
   const preview = state.chapter_preview;
   $('chapter-preview').hidden = !preview;
   $('chapter-preview').open = Boolean(preview);
@@ -222,7 +259,7 @@ function draw(state, resetForm = false) {
     $('resume-url').value = state.settings.api_url;
     $('resume-model').value = state.settings.api_model;
     $('resume-comfy').value = state.settings.comfy_url;
-    $('resume-context-window').value = state.settings.context_window;
+    showContextWindow($('resume-form'), state.settings.context_window, state.settings.context_window_unit);
     $('resume-tokens-per-han-char').value = state.settings.tokens_per_han_char;
     $('resume-context-split-percent').value = state.settings.context_split_percent;
     setPromptConcurrency($('resume-form'), state.settings);
@@ -242,8 +279,22 @@ function projectLabel(state) {
   return state.project_name ? `${state.project_name} · ${state.id.slice(0, 8)}` : projectMetaLabel(state);
 }
 
-function workflowHint(state) {
-  return state.settings.workflow ? '已保存工作流。可选择文件替换。' : '出图前请上传 ComfyUI 导出的 API 格式 JSON。';
+function showFile(input, savedName, emptyText, clear = null) {
+  const row = input.closest('.file-row');
+  const status = row.querySelector('[role="status"]');
+  const file = input.files[0];
+  if (clear) clear.closest('label').hidden = !savedName;
+  const active = file || (savedName && !clear?.checked);
+  row.querySelector('[data-file-action]').textContent = active ? '替换文件' : '选择文件';
+  status.classList.toggle('active-file', Boolean(active));
+  status.textContent = file ? '已选择 ' + file.name
+    : clear?.checked ? '待移除 ' + savedName
+    : savedName ? '已保存 ' + savedName : emptyText;
+}
+
+function showWorkflow(input, settings, clear) {
+  const saved = settings.workflow && (settings.workflow_name || '工作流');
+  showFile(input, saved, '出图前请上传 API 格式 JSON', clear);
 }
 
 async function readWorkflow(file) {
@@ -255,18 +306,14 @@ async function readWorkflow(file) {
 }
 
 function showPromptSkillStatus(form, skill) {
-  const file = form.elements.prompt_skill_file.files[0];
-  const clear = form.elements.clear_prompt_skill.checked;
-  form.querySelector('[data-prompt-skill-status]').textContent = file ? '已选择 ' + file.name
-    : clear ? '保存后移除当前 Skill。'
-    : skill ? '已保存 ' + skill.name : '仅用于场景提示词生成。';
+  const fields = form.elements;
+  showFile(fields.prompt_skill_file, skill?.name, '未添加 Skill', fields.clear_prompt_skill);
 }
 
 function resetPromptSkill(form, skill) {
   const fields = form.elements;
   fields.prompt_skill_file.value = '';
   fields.clear_prompt_skill.checked = false;
-  fields.clear_prompt_skill.closest('label').hidden = !skill;
   showPromptSkillStatus(form, skill);
 }
 
@@ -443,6 +490,31 @@ function drawCardEditor(key, card, allowRedraw) {
   return editor;
 }
 
+function drawScenePlan(state) {
+  const review = state.status === 'review_cards';
+  $('scene-plan').hidden = !review;
+  $('card-form').hidden = review && !state.scenes.length;
+  if (!review) return;
+  const rows = state.scene_exceptions || [];
+  const skipped = rows.reduce((sum, row) => sum + row.skipped, 0);
+  const missing = rows.reduce((sum, row) => sum + row.missing, 0);
+  $('scene-plan-totals').textContent = [
+    '原定 ' + (state.target + skipped) + ' 幕', '已选 ' + state.scenes.length + ' 幕',
+    'AI 留空 ' + skipped + ' 幕', '仍缺 ' + missing + ' 幕',
+  ].join(' · ');
+  $('scene-plan-details').hidden = !rows.length;
+  $('scene-plan-list').replaceChildren(...rows.map(row => {
+    const range = row.first === row.last ? row.first : row.first + '～' + row.last;
+    const label = state.settings.mode === 'book' ? '全书' : row.first ? '第 ' + range + ' 章'
+      : state.settings.mode === 'chapter' ? '第 ' + row.group + ' 章' : '第 ' + row.group + ' 组';
+    const parts = [label];
+    if (row.skipped) parts.push('AI 留空 ' + row.skipped + ' 幕');
+    if (row.missing) parts.push('仍缺 ' + row.missing + ' 幕');
+    return element('li', parts.join(' · '));
+  }));
+  $('empty-new-task').hidden = Boolean(state.scenes.length);
+}
+
 function drawCardReview(state) {
   const cards = Object.entries(state.cards);
   const allowRedraw = editingPausedCards && state.operation !== 'analyze';
@@ -452,8 +524,8 @@ function drawCardReview(state) {
     message += '只想使用人物标签时，清空原外貌即可。';
   }
   if (allowRedraw) message += '改卡后会重绘该人物的出场场景，旧图保留供对照。';
-  const missing = state.chapters_below_scene_target ?? [];
-  if (missing.length) message += '第 ' + missing.join('、') + ' 章的可用场景不足。';
+  drawScenePlan(state);
+  if (!state.scenes.length && !editingPausedCards) message = '没有可绘制的场景。可以调整选幕要求后重新分析。';
   $('card-review-summary').textContent = message;
   $('card-key-field').hidden = editingPausedCards;
   $('generate').textContent = allowRedraw ? '保存并重新生成' : editingPausedCards
@@ -733,6 +805,7 @@ async function poll(id) {
     const info = await http(route(id, 'progress'));
     if (version !== viewVersion) return;
     if (runningStatuses.includes(info.status)) {
+      if (project?.id === id) project.scene_logs = info.scene_logs;
       drawProgress(info);
       polling = setTimeout(() => poll(id), 1700);
     } else {
@@ -767,7 +840,7 @@ $('edit-project').addEventListener('click', () => {
   $('project-dialog-meta').textContent = projectLabel(project);
   $('project-name').value = project.project_name || '';
   $('project-workflow').value = '';
-  $('project-workflow-status').textContent = workflowHint(project);
+  showWorkflow($('project-workflow'), project.settings);
   $('log-raw-scene-responses').checked = project.settings.log_raw_scene_responses;
   updateProjectEditor(project);
   showDeleteConfirmation(false);
@@ -785,8 +858,7 @@ $('back-project-editor').addEventListener('click', () => {
   $('ask-delete-project').focus();
 });
 $('project-workflow').addEventListener('change', () => {
-  const file = $('project-workflow').files[0];
-  $('project-workflow-status').textContent = file?.name || workflowHint(project);
+  showWorkflow($('project-workflow'), project.settings);
   updateProjectEditor(project);
 });
 $('project-editor').addEventListener('submit', (event) => {
@@ -805,9 +877,12 @@ $('project-editor').addEventListener('submit', (event) => {
     fields.disabled = true;
     try {
       if (saveWorkflow) {
-        const { workflow } = await http(route(id, 'workflow'), { workflow: await readWorkflow(file) });
+        const { workflow } = await http(route(id, 'workflow'), { workflow: await readWorkflow(file), workflow_name: file.name });
         project.settings.workflow = workflow;
-        $('workflow-label').textContent = workflowHint(project);
+        project.settings.workflow_name = file.name;
+        $('workflow').value = '';
+        $('clear-workflow').checked = false;
+        showSetupFile('workflow', project.settings);
         $('project-dialog').close();
         notice('ComfyUI 工作流已保存。');
         return;
@@ -871,12 +946,37 @@ $('book').addEventListener('change', () => action(async () => {
   notice('');
 }));
 settingsForm.elements.mode.addEventListener('change', density);
-$('guide').addEventListener('change', () => {
-  $('guide-label').textContent = $('guide').files[0]?.name || '可用指南补充提示词要求。';
-});
-$('workflow').addEventListener('change', () => {
-  $('workflow-label').textContent = $('workflow').files[0]?.name || workflowHint(project);
-});
+function showSetupFile(field, settings) {
+  const clear = $('clear-' + field);
+  if (field === 'workflow') showWorkflow($(field), settings, clear);
+  else showFile($(field), settings.guide && (settings.guide_name || '提示词指南'), '未添加提示词指南', clear);
+}
+
+for (const field of ['guide', 'workflow']) {
+  const input = $(field);
+  const clear = $('clear-' + field);
+  input.addEventListener('change', () => {
+    if (input.files.length) clear.checked = false;
+    showSetupFile(field, project.settings);
+  });
+  clear.addEventListener('change', () => {
+    if (clear.checked) input.value = '';
+    showSetupFile(field, project.settings);
+  });
+}
+
+$('reset-defaults').addEventListener('click', () => action(async () => {
+  if (!project || project.status !== 'imported') return;
+  if (!confirm('恢复当前表单的初始设置并清除下次导入的默认配置？已选文件和未提交的修改将清空，其他项目不受影响。')) return;
+  const id = project.id;
+  const state = await http(route(id, 'reset-defaults'), {});
+  keys.delete(id);
+  if (project?.id === id) {
+    draw(state, true);
+    notice('已恢复初始设置。');
+  }
+}));
+
 settingsForm.addEventListener('submit', (event) => {
   event.preventDefault();
   const invalid = settingsForm.querySelector(':invalid');
@@ -896,18 +996,27 @@ settingsForm.addEventListener('submit', (event) => {
     $('project-status').textContent = '正在提交任务';
     try {
       const fields = settingsForm.elements;
-      const settings = { ...project.settings };
+      const settings = { ...project.settings, ...readContextWindow(settingsForm) };
       for (const [name, value] of Object.entries(settings)) {
         const field = fields.namedItem(name);
         if (field?.type === 'checkbox') settings[name] = field.checked;
         else if (field && !field.disabled && field.type !== 'file') settings[name] = typeof value === 'number' ? Number(field.value) : field.value;
       }
-      if ($('guide').files[0]) settings.guide = await $('guide').files[0].text();
+      for (const field of ['guide', 'workflow']) {
+        const file = $(field).files[0];
+        if (file) {
+          settings[field] = field === 'workflow' ? await readWorkflow(file) : await file.text();
+          settings[field + '_name'] = file.name;
+        } else if ($('clear-' + field).checked) {
+          settings[field] = field === 'workflow' ? null : '';
+          settings[field + '_name'] = '';
+        }
+      }
       settings.prompt_skill = await readPromptSkill(settingsForm, settings.prompt_skill);
-      if ($('workflow').files[0]) settings.workflow = await readWorkflow($('workflow').files[0]);
       const key = $('initial-key').value.trim();
       keys.set(id, key);
       const info = await http(route(id, 'start'), { settings, key });
+      if (info.defaults_warning) notice(info.defaults_warning, true);
       draw({ ...project, ...info, settings });
       polling = setTimeout(() => poll(id), 0);
     } catch (error) {
@@ -1084,7 +1193,7 @@ function resumeSettings() {
     ...readPromptConcurrency($('resume-form')),
   };
   if (!$('resume-budget').hidden) {
-    settings.context_window = Number($('resume-context-window').value);
+    Object.assign(settings, readContextWindow($('resume-form')));
     settings.tokens_per_han_char = Number($('resume-tokens-per-han-char').value);
     settings.context_split_percent = Number($('resume-context-split-percent').value);
   }
@@ -1124,9 +1233,8 @@ $('resume-canceled').addEventListener('click', () => {
   $('resume-form').hidden = false;
   $('resume-key').focus();
 });
-$('new-task').addEventListener('click', () => action(async () => {
+async function startNewTask(button) {
   const { id } = project;
-  const button = $('new-task');
   button.disabled = true;
   try {
     const next = await http(route(id, 'new-task'), {});
@@ -1137,7 +1245,10 @@ $('new-task').addEventListener('click', () => action(async () => {
   } finally {
     button.disabled = false;
   }
-}));
+}
+for (const button of [$('new-task'), $('empty-new-task')]) {
+  button.addEventListener('click', () => action(() => startNewTask(button)));
+}
 $('cancel-job').addEventListener('click', async () => {
   const id = project?.id;
   if (!id || cancelRequests.has(id)) return;

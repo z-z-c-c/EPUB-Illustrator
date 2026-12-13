@@ -24,12 +24,16 @@
       <fieldset id="project-editor-fields">
         <div class="project-editor-section" id="project-settings">
           <label>项目名称<input id="project-name" type="text" maxlength="60" placeholder="留空使用项目短编号"></label>
-          <label>ComfyUI API 工作流<input id="project-workflow" type="file" accept=".json,application/json"></label>
-          <p id="project-workflow-status" class="hint" role="status"></p>
+          <label>ComfyUI API 工作流
+            <span class="file-row">
+              <span class="button upload"><span data-file-action>选择文件</span><input id="project-workflow" type="file" accept=".json,application/json"></span>
+              <span id="project-workflow-status" class="hint" role="status">出图前请上传 API 格式 JSON</span>
+            </span>
+          </label>
           <details class="project-editor-section">
             <summary>诊断</summary>
             <label><input id="log-raw-scene-responses" type="checkbox"> 记录模型原始回复</label>
-            <p class="hint">默认记录失败摘要。开启后，每次写词回复都会保存在本项目的本地日志里。</p>
+            <p class="hint">默认记录角色称谓核对和场景提示词的失败摘要。开启后，本地日志还会保存这两个环节的每次原始回复和核对用的角色编号对照表，可能包含小说原文。</p>
             <div class="card-actions">
               <button id="save-project-diagnostics" type="submit">保存诊断设置</button>
               <a id="scene-errors-log" class="button" hidden>下载失败摘要</a>
@@ -84,10 +88,12 @@
       </details>
       <div class="prompt-fields">
         <label>场景提示词 Skill <span class="muted">可选 · SKILL.md</span>
-          <input name="prompt_skill_file" type="file" accept=".md,text/markdown">
+          <span class="file-row">
+            <span class="button upload"><span data-file-action>选择文件</span><input name="prompt_skill_file" type="file" accept=".md,text/markdown"></span>
+            <span data-prompt-skill-status class="hint" role="status">未添加 Skill</span>
+          </span>
         </label>
-        <label hidden><input name="clear_prompt_skill" type="checkbox"> 移除已保存的 Skill</label>
-        <p class="hint" data-prompt-skill-status role="status"></p>
+        <label class="plot-replacement" hidden><input name="clear_prompt_skill" type="checkbox"> 移除已保存的 Skill</label>
       </div>
   </template>
   <dialog id="prompt-dialog" class="panel" aria-labelledby="prompt-dialog-title">
@@ -136,6 +142,10 @@
       </div>
     </section>
     <section id="setup" hidden>
+      <div class="settings-memory">
+        <p class="hint" id="defaults-status" role="status"></p>
+        <button type="button" id="reset-defaults">恢复初始设置</button>
+      </div>
       <form id="settings" class="columns" novalidate>
         <div class="panel form-section">
           <h2>插图设置</h2>
@@ -153,11 +163,20 @@
             <label id="group-control" hidden>每几章<input name="group_size" type="number" min="1" max="200" value="3" required></label>
             <label><span id="target-label">全书插图张数</span><input name="target" type="number" min="1" max="1000" value="12" required></label>
           </div>
+          <div class="scene-skip-setting">
+            <label class="plot-replacement"><input name="allow_empty_scenes" type="checkbox" checked>允许 AI 留空场景</label>
+            <p class="hint">缺少合适画面时，允许 AI 少选几幕。未声明留空的缺额会自动补提取一次。</p>
+          </div>
           <label>每幕生成几张候选<input name="candidate_count" type="number" min="1" max="16" value="1" required></label>
           <div id="initial-prompt-fields" class="prompt-fields"></div>
           <label>选场景和画面要求<textarea name="preferences" rows="4" placeholder="请注明世界观、时代和技术水平，也可补充选幕和画面偏好。例如：前工业奇幻背景，旅馆用木框窗，城市用石板路，照明用油灯。"></textarea></label>
-          <label>提示词指南 <span class="muted">可选 · MD / TXT</span><input id="guide" type="file" accept=".md,.txt,text/plain,text/markdown"></label>
-          <p id="guide-label" class="hint">可用指南补充提示词要求。</p>
+          <label>提示词指南 <span class="muted">可选 · MD / TXT</span>
+            <span class="file-row">
+              <span class="button upload"><span data-file-action>选择文件</span><input id="guide" type="file" accept=".md,.txt,text/plain,text/markdown"></span>
+              <span id="guide-label" class="hint" role="status">未添加提示词指南</span>
+            </span>
+          </label>
+          <label class="plot-replacement" hidden><input type="checkbox" id="clear-guide">移除已保存的提示词指南</label>
         </div>
         <div class="panel form-section">
           <h2>模型连接</h2>
@@ -167,14 +186,28 @@
             <label>API Key <span class="muted">按需填写</span><input id="initial-key" type="password" autocomplete="off" spellcheck="false"></label>
           </div>
           <div class="field-row context-budget">
-            <label>模型上下文上限（token）<input name="context_window" type="number" min="1" step="1" value="1000000" required></label>
+            <div class="context-size">
+              <label for="context-window">模型上下文上限</label>
+              <div class="context-controls">
+                <input id="context-window" name="context_amount" type="number" min="0.000001" step="any" value="1" required>
+                <select name="context_unit" aria-label="上下文上限单位" title="1 M = 1,000 K = 1,000,000 token">
+                  <option value="M">M</option>
+                  <option value="K">K</option>
+                </select>
+              </div>
+            </div>
             <label>每个汉字估算 token 数<input name="tokens_per_han_char" type="number" min="0" step="any" value="2" required></label>
-            <label>分析分割阈值（%）<input name="context_split_percent" type="number" min="1" max="100" step="1" value="75" required></label>
+            <label>分析分割阈值（%）<input name="context_split_percent" type="number" min="1" max="100" step="1" value="50" required></label>
           </div>
-          <p class="hint">分析请求超过设定的上下文比例时分批，预算包含正文、段落编号和指令。</p>
+          <p class="hint">1 M = 1,000 K = 100 万 token。分析请求超过设定的上下文比例时分批，预算包含正文、段落编号和指令。</p>
           <label>本地 ComfyUI 地址<input name="comfy_url" type="url" value="http://127.0.0.1:8188" required></label>
-          <label>ComfyUI API 工作流<input id="workflow" type="file" accept=".json,application/json"></label>
-          <p id="workflow-label" class="hint">出图前请上传 ComfyUI 导出的 API 格式 JSON。</p>
+          <label>ComfyUI API 工作流
+            <span class="file-row">
+              <span class="button upload"><span data-file-action>选择文件</span><input id="workflow" type="file" accept=".json,application/json"></span>
+              <span id="workflow-label" class="hint" role="status">出图前请上传 API 格式 JSON</span>
+            </span>
+          </label>
+          <label class="plot-replacement" hidden><input type="checkbox" id="clear-workflow">移除已保存的工作流</label>
           <p class="hint">文本 API 会读取正文和提示词指南。ComfyUI 在本地绘图。</p>
           <button id="start-job" type="submit" class="primary">分析小说</button>
           <p id="start-feedback" class="hint start-feedback" role="status"></p>
@@ -195,9 +228,18 @@
           <label>本地 ComfyUI 地址<input id="resume-comfy" type="url" required></label>
         </div>
         <div id="resume-budget" class="field-row context-budget" hidden>
-          <label>模型上下文上限（token）<input id="resume-context-window" type="number" min="1" step="1" value="1000000" required></label>
+          <div class="context-size">
+            <label for="resume-context-window">模型上下文上限</label>
+            <div class="context-controls">
+              <input id="resume-context-window" name="context_amount" type="number" min="0.000001" step="any" value="1" required>
+              <select name="context_unit" aria-label="上下文上限单位" title="1 M = 1,000 K = 1,000,000 token">
+                <option value="M">M</option>
+                <option value="K">K</option>
+              </select>
+            </div>
+          </div>
           <label>每个汉字估算 token 数<input id="resume-tokens-per-han-char" type="number" min="0" step="any" value="2" required></label>
-          <label>分析分割阈值（%）<input id="resume-context-split-percent" type="number" min="1" max="100" step="1" value="75" required></label>
+          <label>分析分割阈值（%）<input id="resume-context-split-percent" type="number" min="1" max="100" step="1" value="50" required></label>
         </div>
         <div class="field-row">
           <label>撰写提示词并发<select name="prompt_concurrency_mode">
@@ -221,6 +263,14 @@
       <div class="review-heading">
         <div><h2>检查角色卡</h2><p id="card-review-summary" class="hint"></p></div>
         <button id="merge-review-cards" type="button" hidden>合并角色</button>
+      </div>
+      <div id="scene-plan" class="panel" hidden>
+        <p id="scene-plan-totals"></p>
+        <details id="scene-plan-details" hidden>
+          <summary>查看留空与缺额明细</summary>
+          <ul id="scene-plan-list" class="hint"></ul>
+        </details>
+        <button type="button" id="empty-new-task" hidden>调整设置并开始新任务</button>
       </div>
       <form id="card-form">
         <fieldset id="card-fields" aria-label="编辑角色卡">

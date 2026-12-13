@@ -42,15 +42,20 @@ JOBS = {}
 PROJECT_DELETIONS = set()
 DEFAULTS = {'api_url': 'https://api.openai.com/v1', 'api_model': '',
             'comfy_url': 'http://127.0.0.1:8188', 'mode': 'book', 'target': 12, 'group_size': 3,
-            'candidate_count': 1, 'preferences': '', 'guide': '', 'prompt_skill': None, 'prompt_format': 'danbooru',
-            'replace_plot_clothing': True, 'prompt_concurrency_mode': 'auto',
+            'candidate_count': 1, 'preferences': '', 'guide': '', 'guide_name': '',
+            'workflow_name': '', 'prompt_skill': None, 'prompt_format': 'danbooru',
+            'replace_plot_clothing': True, 'allow_empty_scenes': True, 'prompt_concurrency_mode': 'auto',
             'prompt_concurrency': DEFAULT_MANUAL_PROMPT_CONCURRENCY,
             'log_raw_scene_responses': False,
-            'context_window': planner.DEFAULT_CONTEXT_WINDOW, 'tokens_per_han_char': planner.DEFAULT_TOKENS_PER_HAN_CHAR,
+            'context_window': planner.DEFAULT_CONTEXT_WINDOW, 'context_window_unit': 'M',
+            'tokens_per_han_char': planner.DEFAULT_TOKENS_PER_HAN_CHAR,
             'context_split_percent': planner.DEFAULT_CONTEXT_SPLIT_PERCENT, 'workflow': None,
             **dict.fromkeys(planner.AFFIX_FIELDS, ''), 'positive_prefix': planner.DEFAULT_POSITIVE_PREFIX}
-ANALYSIS_SETTINGS = ('context_window', 'tokens_per_han_char', 'context_split_percent')
+ANALYSIS_SETTINGS = ('context_window', 'context_window_unit', 'tokens_per_han_char', 'context_split_percent')
 PROMPT_CONCURRENCY_SETTINGS = ('prompt_concurrency_mode', 'prompt_concurrency')
+REMEMBER_FIELDS = ('api_url', 'api_model', 'comfy_url', 'mode', 'target', 'group_size', 'candidate_count',
+                   'allow_empty_scenes', 'preferences', 'guide', 'guide_name', 'prompt_skill', 'prompt_format', 'replace_plot_clothing',
+                   'workflow', 'workflow_name', *ANALYSIS_SETTINGS, *PROMPT_CONCURRENCY_SETTINGS, *planner.AFFIX_FIELDS)
 PERSON_REFERENCE = re.compile(r'(\bPerson[ \t]+)([0-9]+)\b', re.IGNORECASE)
 
 
@@ -99,6 +104,11 @@ def update(folder, state, stage, message):
 
 
 def create_project(source, settings=None, *, source_format='epub'):
+    if settings is None:
+        settings = load_defaults()
+        settings_source = 'defaults' if settings else 'initial'
+    else:
+        settings_source = 'project'
     project_id = uuid.uuid4().hex
     chapter_titles_detected = False
     with TemporaryDirectory(dir=DATA, prefix='.import-') as staging:
@@ -122,7 +132,8 @@ def create_project(source, settings=None, *, source_format='epub'):
         (folder / 'images').mkdir()
         state = {'id': project_id, 'chapter_count': len(book['chapters']), 'status': 'imported', 'stage': 'setup',
                  'source_format': source_format, 'chapter_titles_detected': chapter_titles_detected,
-                 'message': f'{source_format.upper()} 已导入', 'settings': {**DEFAULTS, **(settings or {})},
+                 'message': f'{source_format.upper()} 已导入', 'settings': {**DEFAULTS, **settings},
+                 'settings_source': settings_source,
                  'exports': [], 'cards': {}, 'scenes': [], 'operation': 'analyze'}
         save(folder, state)
         folder.rename(DATA / project_id)
@@ -148,9 +159,18 @@ def purge_deleted_project(folder):
 
 def project_settings(value):
     settings = {key: value.get(key, default) for key, default in DEFAULTS.items()}
+    # Older settings store only the exact token count.
+    if 'context_window_unit' not in value and type(settings['context_window']) is int:
+        settings['context_window_unit'] = 'K' if settings['context_window'] < 1_000_000 else 'M'
     settings['prompt_format'] = planner.prompt_style(settings['prompt_format'])
     settings['prompt_concurrency_mode'] = prompt_concurrency_mode(value)
     return settings
+
+
+def upload_name(value):
+    if not isinstance(value, str):
+        raise ValueError('文件名格式无效。')
+    return value.replace('\\', '/').split('/')[-1].strip()[:255]
 
 
 def clean_prompt_skill(value):
@@ -158,7 +178,7 @@ def clean_prompt_skill(value):
         return None
     if not isinstance(value, dict) or not isinstance(value.get('name'), str) or not isinstance(value.get('text'), str):
         raise ValueError('场景提示词 Skill 格式无效。')
-    name = value['name'].strip()
+    name = upload_name(value['name'])
     if not name.lower().endswith('.md'):
         raise ValueError('请选择 Markdown 格式的 Skill 文件。')
     text = value['text'].removeprefix('\ufeff').strip()
@@ -171,6 +191,8 @@ def clean_settings(value):
     settings = project_settings(value)
     settings['prompt_skill'] = clean_prompt_skill(settings['prompt_skill'])
     settings['prompt_concurrency'] = prompt_concurrency(settings['prompt_concurrency'])
+    if type(settings['allow_empty_scenes']) is not bool:
+        raise ValueError('允许 AI 留空场景必须为勾选或取消勾选。')
     if type(settings['replace_plot_clothing']) is not bool:
         raise ValueError('剧情道具替换开关必须为勾选或取消勾选。')
     if type(settings['log_raw_scene_responses']) is not bool:
@@ -194,7 +216,9 @@ def clean_settings(value):
         if type(settings[field]) is not int or not 1 <= settings[field] <= limit:
             raise ValueError(f'{field} 请填写 1～{limit} 的整数。')
     if type(settings['context_window']) is not int or settings['context_window'] < 1:
-        raise ValueError('模型上下文上限须填写正整数，单位为 token。')
+        raise ValueError('模型上下文上限换算后须为正整数个 token。')
+    if settings['context_window_unit'] not in ('K', 'M'):
+        raise ValueError('上下文上限单位请选择 K 或 M。')
     ratio = settings['tokens_per_han_char']
     if type(ratio) not in (int, float) or ratio <= 0 or (type(ratio) is float and not math.isfinite(ratio)):
         raise ValueError('每个汉字的估算 token 数须填写大于零的数字。')
@@ -202,7 +226,51 @@ def clean_settings(value):
     if type(split_percent) is not int or not 1 <= split_percent <= 100:
         raise ValueError('分析分割阈值须填写 1～100 的整数百分比。')
     settings['workflow'] = ComfyAPI(settings).workflow
+    for field in ('guide', 'workflow'):
+        settings[field + '_name'] = upload_name(settings[field + '_name']) if settings[field] else ''
     return settings
+
+
+def sensitive_workflow(value):
+    if isinstance(value, dict):
+        for name, item in value.items():
+            field = re.sub('[^a-z0-9]', '', name.lower())
+            if item and field.endswith(('apikey', 'accesskey', 'secret', 'password', 'authorization',
+                                        'token', 'credential', 'credentials', 'privatekey')):
+                return True
+            if sensitive_workflow(item):
+                return True
+    elif isinstance(value, list):
+        return any(sensitive_workflow(item) for item in value)
+    elif isinstance(value, str):
+        return bool(re.search(r'(?i)\b(?:bearer\s+\S+|sk-[\w-]{12,}|(?:api[_-]?key|token|password)=\S+)', value))
+    return False
+
+
+def reusable_settings(settings):
+    values = {name: settings[name] for name in REMEMBER_FIELDS if name in settings}
+    if sensitive_workflow(values.get('workflow')):
+        values.update(workflow=None, workflow_name='')
+    return values
+
+
+def load_defaults():
+    try:
+        record = read(DATA, 'defaults.json')
+        if not isinstance(record, dict) or record.get('version') != 1 or not isinstance(record.get('settings'), dict):
+            return {}
+        return reusable_settings(clean_settings(record['settings']))
+    except (OSError, ValueError, TypeError, RecursionError):
+        return {}
+
+
+def remember_defaults(settings):
+    values = reusable_settings(settings)
+    record = json.dumps({'version': 1, 'settings': values}, ensure_ascii=False)
+    atomic(DATA / 'defaults.json', record.encode('utf-8'))
+    if settings['workflow'] and not values['workflow']:
+        return '工作流可能含有凭证，仅保存在本项目中，下次导入需重新选择。'
+    return ''
 
 
 def prompt_concurrency(value):
@@ -259,14 +327,13 @@ def extract_book(folder, state, book, api, stop):
                     identities.add_profiles(profiles, results[part_key], positions)
 
     extract_batches(planner.analysis_batches(book, settings, remaining, legacy_layout=legacy_layout), '正在分析')
-    if settings['mode'] == 'chapter':
-        missing = list(planner.chapter_shortfalls(book, results, settings['target']).items())
-        # Smaller retries keep attention on the missing chapters and bound response size.
-        batches = []
-        for offset in range(0, len(missing), 4):
-            batches.extend(planner.analysis_batches(
-                book, settings, supplement=dict(missing[offset:offset + 4]), legacy_layout=legacy_layout))
-        extract_batches(batches, '正在补提取场景')
+    missing = list(planner.group_shortfalls(book, results, settings).items())
+    # One focused pass per shortage, packing at most four affected quotas together.
+    batches = []
+    for offset in range(0, len(missing), 4):
+        batches.extend(planner.analysis_batches(
+            book, settings, supplement=dict(missing[offset:offset + 4]), legacy_layout=legacy_layout))
+    extract_batches(batches, '正在补提取场景')
     return results
 
 
@@ -986,6 +1053,10 @@ def summary(state):
             'can_delete': job is None}
 
 
+def diagnostic_files(folder):
+    return [name for name in (SCENE_ERROR_LOG, SCENE_RESPONSE_LOG) if (folder / name).is_file()]
+
+
 def details(folder, state):
     book = read(folder, 'book.json')
     texts = {p['id']: p['text'] for chapter in book['chapters'] for p in chapter['paragraphs']}
@@ -1000,16 +1071,25 @@ def details(folder, state):
         last_redraw = None
     output = {**summary(state), 'settings': project_settings(state['settings']), 'cards': cards, 'scenes': [],
               'wardrobe_groups': wardrobe.DEFAULT_GROUPS, 'last_redraw': last_redraw}
-    output['scene_logs'] = [name for name in (SCENE_ERROR_LOG, SCENE_RESPONSE_LOG) if (folder / name).is_file()]
+    output['settings_source'] = state.get('settings_source', 'initial')
+    output['scene_logs'] = diagnostic_files(folder)
     if output['source_format'] == 'txt' and output['status'] == 'imported':
         output['chapter_preview'] = {'detected': state.get('chapter_titles_detected', False),
                                      'titles': [chapter['title'] for chapter in book['chapters']]}
     groups = state.get('groups', [])
     output['target'] = sum(group['target'] for group in groups)
-    if groups and state['settings']['mode'] == 'chapter':
+    if groups:
         active_counts = Counter(scene['group'] for scene in scenes)
-        output['chapters_below_scene_target'] = [group['id'] + 1 for group in groups
-                                                 if active_counts[group['id']] < group['target']]
+        exceptions = []
+        for group in groups:
+            skipped = group.get('skipped_scenes', 0)
+            missing = max(0, group['target'] - active_counts[group['id']])
+            if skipped or missing:
+                exceptions.append({'group': group['id'] + 1, 'first': group.get('first_chapter'),
+                                   'last': group.get('last_chapter'), 'skipped': skipped, 'missing': missing})
+        output['scene_exceptions'] = exceptions
+        if state['settings']['mode'] == 'chapter':
+            output['chapters_below_scene_target'] = [row['group'] for row in exceptions if row['missing']]
     for scene in scenes:
         row = {**scene, 'text': texts[scene['anchor']][:2000],
                'chapter_title': book['chapters'][scene['chapter']]['title']}
@@ -1085,6 +1165,7 @@ class Handler(BaseHTTPRequestHandler):
                 value = details(folder, state)
             elif tail == 'progress':
                 value = summary(state)
+                value['scene_logs'] = diagnostic_files(folder)
         if tail is None or tail == 'progress':
             return self.json_reply(value)
         if re.fullmatch(r'images/[a-f0-9]{32}\.(png|jpg)', tail):
@@ -1115,7 +1196,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self.json_reply(summary(state), 201)
             match = re.fullmatch(
                 r'/api/projects/([a-f0-9]{32})/'
-                r'(start|resume|pause|cancel|new-task|rename|delete|cards|merge-characters|prompt-settings|workflow|diagnostics|preview-wardrobe|generate-wardrobe|generate|rerender|scene|export)',
+                r'(start|reset-defaults|resume|pause|cancel|new-task|rename|delete|cards|merge-characters|prompt-settings|workflow|diagnostics|preview-wardrobe|generate-wardrobe|generate|rerender|scene|export)',
                 path)
             if not match:
                 return self.json_reply({'error': '页面不存在。'}, 404)
@@ -1144,12 +1225,26 @@ class Handler(BaseHTTPRequestHandler):
                     return self.json_reply(summary(state))
                 if project in JOBS:
                     return self.json_reply({'error': '当前项目还在批量运行。'}, 409)
+                if action == 'reset-defaults':
+                    if state['status'] != 'imported':
+                        raise ValueError('只能在分析小说前恢复初始设置。')
+                    (DATA / 'defaults.json').unlink(missing_ok=True)
+                    diagnostics = state['settings'].get('log_raw_scene_responses', False)
+                    state['settings'] = {**DEFAULTS, 'log_raw_scene_responses': diagnostics}
+                    state['settings_source'] = 'initial'
+                    save(folder, state)
+                    return self.json_reply(details(folder, state))
                 if action == 'start':
                     if state['status'] != 'imported':
                         raise ValueError('这个项目已经启动。可以恢复或重绘。')
                     state['settings'] = clean_settings(body.get('settings', {}))
                     state['operation'] = 'analyze'
                     start(folder, state, key.strip())
+                    try:
+                        warning = remember_defaults(state['settings'])
+                    except OSError:
+                        warning = '任务已启动，但无法保存下次导入的设置，请检查数据目录。'
+                    return self.json_reply({**summary(state), 'defaults_warning': warning})
                 elif action == 'resume':
                     if summary(state)['status'] not in {'paused', 'error', 'canceled'}:
                         raise ValueError('当前没有可恢复的任务。')
@@ -1188,6 +1283,7 @@ class Handler(BaseHTTPRequestHandler):
                 elif action == 'workflow':
                     comfy = ComfyAPI({**state['settings'], 'workflow': body.get('workflow')})
                     comfy.require_workflow()
+                    state['settings']['workflow_name'] = upload_name(body.get('workflow_name', ''))
                     state['settings']['workflow'] = comfy.workflow
                     save(folder, state)
                     return self.json_reply({'workflow': comfy.workflow})
@@ -1210,6 +1306,8 @@ class Handler(BaseHTTPRequestHandler):
                         if state['status'] != 'review_cards':
                             raise ValueError('请先完成小说分析并检查角色卡。')
                         if action == 'generate':
+                            if not any(scene['active'] for scene in state['scenes']):
+                                raise ValueError('没有可绘制的场景，请调整设置后开始新任务。')
                             ComfyAPI(state['settings']).require_workflow()
                         self.edit_cards(state, body.get('cards', {}))
                     if action == 'generate':
@@ -1290,13 +1388,11 @@ class Handler(BaseHTTPRequestHandler):
                 return self.json_reply({'error': '项目不存在。'}, 404)
             source = read(folder)
             info = summary(source)
-            if info['status'] != 'canceling' and info['stage'] != 'canceled':
+            empty_review = info['status'] == 'review_cards' and not any(s['active'] for s in source['scenes'])
+            if not empty_review and info['status'] != 'canceling' and info['stage'] != 'canceled':
                 return self.json_reply({'error': '请先取消当前任务。'}, 409)
             previous_settings = project_settings(source['settings'])
-            settings = {name: previous_settings[name]
-                        for name in ('api_url', 'api_model', 'comfy_url', *PROMPT_CONCURRENCY_SETTINGS,
-                                     *ANALYSIS_SETTINGS, 'prompt_format',
-                                     'prompt_skill', *planner.AFFIX_FIELDS)}
+            settings = reusable_settings(previous_settings)
         return self.json_reply(summary(create_project(folder, settings)), 201)
 
     def wardrobe_card(self, state, body):

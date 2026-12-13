@@ -18,6 +18,7 @@ AUTO_PROMPT_START = 4
 DEFAULT_MANUAL_PROMPT_CONCURRENCY = 50
 MAX_PROMPT_CONCURRENCY = 256
 SCENE_PROMPT_ATTEMPTS = 3
+IDENTITY_ATTEMPTS = 3
 SCENE_ERROR_LOG = 'text-api-errors.jsonl'
 SCENE_RESPONSE_LOG = 'text-api-responses.jsonl'
 
@@ -238,7 +239,7 @@ class TextAPI:
         self.log_lock = Lock()
         self.log_raw_scene_responses = settings.get('log_raw_scene_responses', False)
 
-    def record_scene_response(self, batch, attempt, response, parsed, json_mode, error=None, *, accepted=None):
+    def record_response(self, batch, attempt, response, parsed, json_mode, error=None, *, accepted=None):
         if batch is None or (error is None and not self.log_raw_scene_responses):
             return
         envelope = response if isinstance(response, dict) else {}
@@ -263,27 +264,30 @@ class TextAPI:
             if not isinstance(content, str):
                 record['content_type'] = type(content).__name__
         prompts = parsed.get('prompts') if isinstance(parsed, dict) else None
-        if isinstance(prompts, dict):
+        if 'scene_ids' in batch and isinstance(prompts, dict):
             record['returned_scene_ids'] = list(prompts)
             record['missing_scene_ids'] = [scene_id for scene_id in batch['scene_ids'] if scene_id not in prompts]
         if accepted is not None:
             record['accepted_scene_ids'] = list(accepted)
+        identity_map = record.pop('identity_map', None)
         if error is not None:
             if self.key:
                 record['error'] = record['error'].replace(self.key, '[API Key]')
-            self.append_scene_log(SCENE_ERROR_LOG, record)
+            self.append_log(SCENE_ERROR_LOG, record)
         if self.log_raw_scene_responses:
+            if identity_map is not None:
+                record['identity_map'] = identity_map
             if isinstance(content, str) and self.key:
                 content = content.replace(self.key, '[API Key]')
-            self.append_scene_log(SCENE_RESPONSE_LOG, {**record, 'content': content if isinstance(content, str) else None})
+            self.append_log(SCENE_RESPONSE_LOG, {**record, 'content': content if isinstance(content, str) else None})
 
-    def append_scene_log(self, filename, record):
+    def append_log(self, filename, record):
         path = self.scene_log_dir / filename
         try:
             with self.log_lock, path.open('a', encoding='utf-8', errors='backslashreplace') as log:
                 log.write(json.dumps(record, ensure_ascii=False) + '\n')
         except OSError:
-            logging.getLogger(__name__).warning('无法写入场景提示词日志 %s', path)
+            logging.getLogger(__name__).warning('无法写入文本模型诊断日志 %s', path)
 
     def _complete(self, messages, timeout, *, scene_prompt=False):
         if self.check_cancel is not None:
@@ -302,24 +306,34 @@ class TextAPI:
             del body['response_format']
             return send(self.url, body, self.key, local=self.local, timeout=timeout), False
 
-    def ask(self, system, payload, validator, *, timeout=120):
+    def ask(self, system, payload, validator, *, timeout=120, identity_batch=None):
         messages = _json_messages(system, payload)
+        attempts = IDENTITY_ATTEMPTS if identity_batch is not None else 2
         batch = None
-        if self.scene_log_dir is not None and 'scenes' in payload:
-            batch = {'batch_id': uuid.uuid4().hex, 'scene_ids': list(payload['scenes'])}
-        for attempt in range(2):
+        if self.scene_log_dir is not None and identity_batch is not None:
+            batch = {'stage': 'identity_audit', 'batch_id': uuid.uuid4().hex, 'batch_number': identity_batch,
+                     'source_ids': list(payload['sources']), 'target_ids': list(payload['named_targets'])}
+            if self.log_raw_scene_responses:
+                batch['identity_map'] = {
+                    code: {k: v for k, v in entry.items() if k in ('name', 'scope', 'self_target')}
+                    for field in ('sources', 'named_targets') for code, entry in payload[field].items()}
+        elif self.scene_log_dir is not None and 'scenes' in payload:
+            batch = {'stage': 'scene_prompts', 'batch_id': uuid.uuid4().hex, 'scene_ids': list(payload['scenes'])}
+        for attempt in range(1, attempts + 1):
             response, json_mode = self._complete(messages, timeout)
             parsed = None
             try:
                 parsed = _completion_json(response)
                 result = validator(parsed)
             except (ValueError, KeyError, TypeError, AttributeError, IndexError) as error:
-                self.record_scene_response(batch, attempt + 1, response, parsed, json_mode, error)
-                if attempt:
-                    raise ProviderError(f'文本模型未按要求返回内容（{error}）') from None
-                messages.append({'role': 'user', 'content': f'Return valid JSON in the requested schema. Fix: {error}.'})
+                self.record_response(batch, attempt, response, parsed, json_mode, error)
+                if attempt == attempts:
+                    context = f'角色称谓核对第 {identity_batch} 批，' if identity_batch is not None else ''
+                    raise ProviderError(f'{context}文本模型未按要求返回内容（{error}）') from None
+                messages[2:] = [{'role': 'user', 'content':
+                                 f'Return the complete valid JSON object. Fix these errors from the last attempt: {error}'}]
             else:
-                self.record_scene_response(batch, attempt + 1, response, parsed, json_mode)
+                self.record_response(batch, attempt, response, parsed, json_mode)
                 return result
 
     def ask_scene_prompts(self, system, payload, validate_scene, *, timeout=120):
@@ -356,8 +370,8 @@ class TextAPI:
                         errors.append(str(error))
             failure = ValueError('\n'.join(errors)) if errors else None
             if self.scene_log_dir is not None:
-                batch = {'batch_id': batch_id, 'scene_ids': list(pending)}
-                self.record_scene_response(batch, attempt, response, parsed, json_mode, failure, accepted=accepted)
+                batch = {'stage': 'scene_prompts', 'batch_id': batch_id, 'scene_ids': list(pending)}
+                self.record_response(batch, attempt, response, parsed, json_mode, failure, accepted=accepted)
             results.update(accepted)
             if failure is None:
                 return {scene_id: results[scene_id] for scene_id in payload['scenes']}

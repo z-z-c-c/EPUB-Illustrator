@@ -109,10 +109,10 @@ EXTRACTION_INSTRUCTIONS = (
     'position within the original paragraph. Cite the paragraph ID itself. Follow the user-configured '
     'scene_request: chapter means the target applies separately to every chapter; group means it applies '
     'once per chapter group; book means one target for the entire book. For each distinct scene_group in '
-    'this request, aim to produce at least group_target scenes across its supplied text. Do not leave out '
-    'a chapter in chapter mode simply because its events are quiet: consider grounded portraits, ordinary '
-    'activities or settings. Use only suitable scenes supported by this text; a fragment or sparse chapter '
-    'may support fewer. Use distinct anchors and stay within group_candidate_limit, including optional '
+    'this request, meet group_target across its supplied text. This is the number of NEW scenes requested '
+    'for that group, including on a supplement. Do not skip quiet chapters in chapter mode: consider '
+    'grounded portraits, ordinary activities or settings. Use only scenes supported by this text. '
+    'Use distinct anchors and stay within group_candidate_limit, including optional '
     'alternatives. If excluded_scene_anchors is provided, use other anchors for new scenes. A group '
     'with a zero target can still contribute observations. Use the same names across chapters and return '
     'empty arrays only where there is no suitable content for that field.'
@@ -128,13 +128,26 @@ EXTRACTION_ADDENDUM = (
     'narrators local when uncertain. In an observation add "narrates":true when the identified person is this '
     'passage’s actual narrator, including when the narrator has a known name. If the anchor explicitly links '
     'their name to the narrator or an alias, include that short exact excerpt as "identity_quote". '
-    'Cite anchors only from this batch.'
+    'Copy each anchor exactly from chapters[].paragraphs[].id in this request.'
 )
+
+
+def extraction_instructions(payload):
+    rules = EXTRACTION_INSTRUCTIONS + EXTRACTION_ADDENDUM
+    if not payload.get('scene_request', {}).get('allow_empty_scenes', True):
+        return rules + ' No voluntary skips. Fill every group_target with distinct grounded scenes. Omit skipped_scenes.'
+    return rules + (
+        ' Aim to fill every group_target first. Only if the supplied text cannot support enough distinct '
+        'suitable scenes, explicitly declare the intentional shortfall in an optional top-level JSON object '
+        '"skipped_scenes" mapping the exact scene_group number as a string to the positive integer count '
+        'of unfilled slots. Example: {"12":1} means one slot deliberately left empty for scene_group 12. '
+        'Count once per group, not per chapter or fragment. In a split group assess only this request. '
+        'Valid scenes plus skips must meet group_target. Omit full groups and do not give reasons.')
 
 
 DEFAULT_CONTEXT_WINDOW = 1_000_000
 DEFAULT_TOKENS_PER_HAN_CHAR = 2
-DEFAULT_CONTEXT_SPLIT_PERCENT = 75
+DEFAULT_CONTEXT_SPLIT_PERCENT = 50
 NON_ASCII = re.compile(r'[^\x00-\x7f]+')
 ASCII_WORD = re.compile(r'[A-Za-z0-9]+')
 PROFILE_TOKEN_LIMIT = 1200
@@ -234,7 +247,7 @@ def request_tokens(payload, ratio, instructions):
 
 def pack_analysis(payload, settings, *, legacy_layout=False, profiles_expected=False):
     ratio, budget = analysis_budget(settings)
-    instructions = EXTRACTION_INSTRUCTIONS + ('' if legacy_layout else EXTRACTION_ADDENDUM)
+    instructions = EXTRACTION_INSTRUCTIONS if legacy_layout else extraction_instructions(payload)
     envelope = {**payload, 'chapters': []}
     content_budget = budget - request_tokens(envelope, ratio, instructions)
     reserve = min(PROFILE_TOKEN_LIMIT, content_budget // 10) if not legacy_layout and content_budget > 0 else 0
@@ -251,18 +264,28 @@ def pack_analysis(payload, settings, *, legacy_layout=False, profiles_expected=F
     return [{**envelope, 'chapters': batch} for batch in balance_batches(fragments, limit)]
 
 
+def extraction_profile(profile):
+    """Keep historical paragraph IDs local, including the anchor attached to a quote."""
+    entry = {field: profile[field] for field in ('name', 'identity_kind', 'aliases', 'last_chapter')}
+    entry['narrated_before'] = 'narration' in profile['anchors']
+    if profile.get('identity_evidence'):
+        entry['identity_evidence'] = profile['identity_evidence']['quote']
+    return entry
+
+
 def with_character_profiles(payload, profiles, settings):
     if not profiles:
         return payload
     ratio, budget = analysis_budget(settings)
     available = min(PROFILE_TOKEN_LIMIT, budget - request_tokens(
-        payload, ratio, EXTRACTION_INSTRUCTIONS + EXTRACTION_ADDENDUM))
+        payload, ratio, extraction_instructions(payload)))
     roster = []
     for profile in profiles:
-        candidate = {'prior_characters': [*roster, profile]}
+        entry = extraction_profile(profile)
+        candidate = {'prior_characters': [*roster, entry]}
         # Account for the extra comma and space inside the request object.
         if estimate_tokens(json.dumps(candidate, ensure_ascii=False), ratio) <= available:
-            roster.append(profile)
+            roster.append(entry)
     return {**payload, 'prior_characters': roster} if roster else payload
 
 
@@ -272,28 +295,54 @@ def analysis_batches(book, settings, remaining=None, *, supplement=None, legacy_
     records = []
     mode = settings['mode']
     for first, last, target in quotas(mode, settings['target'], settings['group_size'], len(chapters)):
+        if supplement is not None and first not in supplement:
+            continue
         for index in range(first, last):
-            if supplement is not None and index not in supplement:
-                continue
             chapter = chapters[index]
             paragraphs = chapter['paragraphs'] if remaining is None else remaining.get(index, chapter['paragraphs'])
             if not paragraphs:
                 continue
-            requested = supplement[index]['target'] if supplement is not None else target
+            requested = supplement[first]['target'] if supplement is not None else target
             record = {'number': index + 1, 'title': chapter['title'], 'scene_group': first + 1,
                       'group_target': requested, 'group_candidate_limit': candidate_limit(requested),
                       'paragraphs': [{key: p[key] for key in ('id', 'text', 'offset') if key in p}
                                      for p in paragraphs]}
             if supplement is not None:
-                record['excluded_scene_anchors'] = supplement[index]['anchors']
+                used = supplement[first]['anchors']
+                record['excluded_scene_anchors'] = sorted(p['id'] for p in paragraphs if p['id'] in used)
+                if len(record['excluded_scene_anchors']) == len(paragraphs):
+                    continue
             records.append(record)
     if not records:
         return []
     scene_request = {'mode': mode, 'target': settings['target'], 'chapter_count': len(chapters)}
+    # Enabled is implicit so existing analysis checkpoints keep their payload hashes.
+    if not settings.get('allow_empty_scenes', True):
+        scene_request['allow_empty_scenes'] = False
     if mode == 'group':
         scene_request['chapters_per_group'] = settings['group_size']
     payload = {'chapters': records, 'preferences': settings['preferences'], 'scene_request': scene_request}
     return pack_analysis(payload, settings, legacy_layout=legacy_layout, profiles_expected=supplement is not None)
+
+
+def validated_skips(payload, scenes, declarations):
+    """An absent or invalid declaration is a shortage, never an intentional skip."""
+    chapters = payload['chapters']
+    targets = {str(ch['scene_group']): ch['group_target'] for ch in chapters}
+    counts = dict.fromkeys(targets, 0)
+    if not (payload['scene_request'].get('allow_empty_scenes', True) and isinstance(declarations, dict)):
+        return counts
+    anchors = {scene['anchor'] for scene in scenes}
+    filled = Counter()
+    for ch in chapters:
+        for paragraph in ch['paragraphs']:
+            if paragraph['id'] in anchors:
+                filled[str(ch['scene_group'])] += 1
+                anchors.remove(paragraph['id'])
+    for key, count in declarations.items():
+        if key in targets and type(count) is int and 0 < count <= targets[key] - filled[key]:
+            counts[key] = count
+    return counts
 
 
 def extract(api, payload):
@@ -350,19 +399,46 @@ def extract(api, payload):
                                      'clothes': wardrobe.original_items(row.get('clothes'), row['anchor'])})
                 if 0 < len(quote) <= 120 and any(quote in text for text in passages[row['anchor']]):
                     observations[-1]['identity_quote'] = quote
-        return {'scenes': [s for s in scenes if s['title'] and s['summary']], 'observations': observations,
+        scenes = [s for s in scenes if s['title'] and s['summary']]
+        return {'scenes': scenes, 'observations': observations,
+                'skipped_scenes': validated_skips(payload, scenes, value.get('skipped_scenes')),
+                'supplement': 'excluded_scene_anchors' in payload['chapters'][0],
                 'clothes_analyzed': True, 'profiles_analyzed': True}
-    return api.ask(EXTRACTION_INSTRUCTIONS + EXTRACTION_ADDENDUM, payload, validate, timeout=600)
+    return api.ask(extraction_instructions(payload), payload, validate, timeout=600)
 
 
-def chapter_shortfalls(book, results, target):
-    anchors = {scene['anchor'] for result in results.values() for scene in result['scenes']}
+def scene_quotas(book, results, settings):
+    """Reconcile each original quota once, after deduplicating all its batches."""
+    initial = {scene['anchor'] for result in results.values() if not result.get('supplement')
+               for scene in result['scenes']}
+    extra = {scene['anchor'] for result in results.values() if result.get('supplement')
+             for scene in result['scenes']}
+    skips = {}
+    if settings.get('allow_empty_scenes', True):
+        for result in results.values():
+            for group, count in result.get('skipped_scenes', {}).items():
+                # Fragments share a target. Only accept skips confirmed by every fragment
+                # of this pass. A supplement covers additional, previously missing slots.
+                key = (group, result.get('supplement', False))
+                skips[key] = min(count, skips.get(key, count))
+    chapters = book['chapters']
+    for first, last, requested in quotas(settings['mode'], settings['target'], settings['group_size'], len(chapters)):
+        ids = {p['id'] for ch in chapters[first:last] for p in ch['paragraphs']}
+        key = str(first + 1)
+        used = ids & initial
+        skipped = min(skips.get((key, False), 0), max(0, requested - len(used)))
+        # Spare alternatives from a supplement must not reopen previously confirmed skips.
+        used.update(ids & extra)
+        skipped += min(skips.get((key, True), 0), max(0, requested - skipped - len(used)))
+        yield first, last, requested - skipped, skipped, used, len(ids)
+
+
+def group_shortfalls(book, results, settings):
     missing = {}
-    for index, chapter in enumerate(book['chapters']):
-        used = sorted({paragraph['id'] for paragraph in chapter['paragraphs']} & anchors)
-        desired = min(target, len(chapter['paragraphs']))
-        if len(used) < desired:
-            missing[index] = {'target': desired - len(used), 'anchors': used}
+    for first, _, target, _, used, capacity in scene_quotas(book, results, settings):
+        needed = min(target, capacity) - len(used)
+        if needed > 0:
+            missing[first] = {'target': needed, 'anchors': used}
     return missing
 
 
@@ -377,9 +453,9 @@ def select(book, results, settings):
                 unique[scene['anchor']] = scene
     groups = []
     scenes = []
-    for group_id, (start, end, target) in enumerate(quotas(settings['mode'], settings['target'],
-                                                          settings['group_size'], len(book['chapters']))):
-        group = {'target': target, 'id': group_id}
+    for group_id, (start, end, target, skipped, _, _) in enumerate(scene_quotas(book, results, settings)):
+        group = {'target': target, 'id': group_id, 'skipped_scenes': skipped,
+                 'first_chapter': start + 1, 'last_chapter': end}
         groups.append(group)
         pool = [scene for scene in unique.values() if start <= locations[scene['anchor']][0] < end]
         chosen = []

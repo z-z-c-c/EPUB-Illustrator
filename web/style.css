@@ -30,7 +30,7 @@ h3 { font-size: 17px; }
 #project-dialog::backdrop, #merge-dialog::backdrop, #prompt-dialog::backdrop { background: #17282266; }
 #project-editor, .project-editor-section { display: grid; gap: 12px; }
 #project-editor-fields { min-width: 0; padding: 0; margin: 0; border: 0; }
-#project-name, #project-workflow { display: block; width: 100%; margin-top: 6px; }
+#project-name { display: block; width: 100%; margin-top: 6px; }
 #project-editor-feedback:empty { display: none; }
 #project-editor-feedback.error, #merge-feedback.error, #prompt-settings-feedback.error, .danger-text { color: #732b17; }
 .danger { color: white; background: #8c3427; border-color: #8c3427; }
@@ -42,11 +42,15 @@ h3 { font-size: 17px; }
 .project-status[data-status="error"], .start-feedback.error, #card-feedback.error,
 .wardrobe-editor .error, .edit-prompts .error { color: #732b17; }
 .project-status[data-status="error"] { background: #f9e9e0; }
+.settings-memory { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 12px; }
+#settings .hint { overflow-wrap: anywhere; }
 .columns { display: grid; grid-template-columns: 1.1fr 1fr; gap: 16px; }
 .form-section { padding: 23px; display: grid; align-content: start; gap: 16px; }
 .field-row { display: flex; flex-wrap: wrap; gap: 12px; }
 #chapter-preview-titles { max-height: 14rem; overflow: auto; overflow-wrap: anywhere; margin-block: 8px 0; padding-inline-start: 28px; }
 .field-row > label { flex: 1 1 115px; min-width: 0; }
+.context-size { flex: 1 1 145px; min-width: 0; display: flex; flex-direction: column; justify-content: space-between; }
+.context-controls { display: grid; grid-template-columns: minmax(0, 1fr) 4rem; gap: 5px; font-size: 14px; font-weight: 650; }
 .form-section label, #resume-form label, .edit-prompts label, #card-review label { display: block; font-size: 14px; font-weight: 650; }
 .form-section .context-budget > label, #resume-form .context-budget > label { display: flex; flex-direction: column; justify-content: space-between; }
 input, select, textarea { font: inherit; color: inherit; background: white; border: 1px solid #b8c6ba; border-radius: 7px; padding: 8px 10px; }
@@ -61,6 +65,13 @@ textarea { resize: vertical; }
 button:disabled { opacity: .48; cursor: default; }
 .upload { position: relative; flex-shrink: 0; }
 .upload input { position: absolute; inset: 0; opacity: 0; width: 100%; cursor: pointer; }
+.file-row { display: flex; align-items: center; gap: 10px; margin-top: 6px; }
+.file-row .upload { padding: 6px 12px; font-size: 14px; }
+.file-row .upload input { height: 100%; margin: 0; padding: 0; }
+.file-row .upload:has(input:disabled) { opacity: .48; }
+.file-row input:disabled { cursor: default; }
+.file-row .hint { font-weight: 400; overflow-wrap: anywhere; }
+.file-row .hint.active-file { color: var(--green); font-weight: 600; }
 :focus-visible, .upload:focus-within { outline: 2px solid var(--green); outline-offset: 3px; }
 summary { cursor: pointer; font-weight: 650; }
 .advanced { display: grid; gap: 12px; padding-top: 12px; }
@@ -78,6 +89,11 @@ summary { cursor: pointer; font-weight: 650; }
 #card-editors { display: grid; gap: 16px; }
 .card-editor, .card-submit { display: grid; gap: 13px; padding: 18px 20px; }
 .card-editor { overflow-wrap: anywhere; }
+.scene-skip-setting .hint { margin-top: 4px; }
+#scene-plan { padding: 14px 18px; margin-bottom: 16px; }
+#scene-plan-totals { color: var(--dark); font-weight: 650; }
+#scene-plan-details, #empty-new-task { margin-top: 8px; }
+#scene-plan-list { max-height: 14rem; overflow: auto; margin: 6px 0 0; padding-left: 20px; }
 .card-submit { margin-top: 16px; }
 .card-submit input { max-width: 320px; }
 .card-submit p:empty { display: none; }
@@ -197,7 +213,7 @@ summary { cursor: pointer; font-weight: 650; }
 }
 
 .prompt-fields, .scene-person { display: grid; gap: 8px; }
-.form-section .plot-replacement { display: flex; align-items: baseline; gap: 8px; }
+.form-section .plot-replacement { display: flex; align-items: center; gap: 8px; }
 .form-section .plot-replacement input { width: auto; margin: 0; }
 .scene-person { border: 1px solid var(--border); border-radius: 8px; padding: 10px; }
 #review-key { width: 145px; }
