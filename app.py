@@ -7,13 +7,16 @@ import os
 import re
 import secrets
 import shutil
+import socket
 import threading
 import time
 import uuid
 import webbrowser
 import zipfile
 from collections import Counter
+from contextlib import contextmanager
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from http.client import HTTPConnection, HTTPException
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from itertools import islice
 from pathlib import Path
@@ -25,6 +28,7 @@ import epub
 import identities
 import planner
 import txt_book
+import scoring_client
 import wardrobe
 import wardrobe_import
 from providers import (
@@ -41,6 +45,8 @@ LOCK = threading.RLock()
 JOBS = {}
 PROJECT_DELETIONS = set()
 DEFAULTS = {'api_url': 'https://api.openai.com/v1', 'api_model': '',
+            'hq_enabled': True, 'hq_url': scoring_client.DEFAULT_URL,
+            'unload_comfy': True, 'unload_scorer': True,
             'comfy_url': 'http://127.0.0.1:8188', 'mode': 'book', 'target': 12, 'group_size': 3,
             'candidate_count': 1, 'preferences': '', 'guide': '', 'guide_name': '',
             'workflow_name': '', 'prompt_skill': None, 'prompt_format': 'danbooru',
@@ -53,7 +59,7 @@ DEFAULTS = {'api_url': 'https://api.openai.com/v1', 'api_model': '',
             **dict.fromkeys(planner.AFFIX_FIELDS, ''), 'positive_prefix': planner.DEFAULT_POSITIVE_PREFIX}
 ANALYSIS_SETTINGS = ('context_window', 'context_window_unit', 'tokens_per_han_char', 'context_split_percent')
 PROMPT_CONCURRENCY_SETTINGS = ('prompt_concurrency_mode', 'prompt_concurrency')
-REMEMBER_FIELDS = ('api_url', 'api_model', 'comfy_url', 'mode', 'target', 'group_size', 'candidate_count',
+REMEMBER_FIELDS = ('hq_enabled', 'hq_url', 'unload_comfy', 'unload_scorer', 'api_url', 'api_model', 'comfy_url', 'mode', 'target', 'group_size', 'candidate_count',
                    'allow_empty_scenes', 'preferences', 'guide', 'guide_name', 'prompt_skill', 'prompt_format', 'replace_plot_clothing',
                    'workflow', 'workflow_name', *ANALYSIS_SETTINGS, *PROMPT_CONCURRENCY_SETTINGS, *planner.AFFIX_FIELDS)
 PERSON_REFERENCE = re.compile(r'(\bPerson[ \t]+)([0-9]+)\b', re.IGNORECASE)
@@ -207,12 +213,13 @@ def clean_settings(value):
             raise ValueError(f'{name} 的内容格式不正确。')
         settings[name] = settings[name].strip()
     settings['api_url'] = base_url(settings['api_url'])
+    settings.update(hq_config(settings))
     settings['comfy_url'] = base_url(settings['comfy_url'], local=True)
     if not settings['api_model']:
         raise ValueError('请填写文本模型的 API model ID。')
     if settings['mode'] not in {'book', 'chapter', 'group'}:
         raise ValueError('插图密度或提示词格式无效。')
-    for field, limit in [('target', 1000), ('group_size', 200), ('candidate_count', 16)]:
+    for field, limit in [('target', 1000), ('group_size', 200), ('candidate_count', 20)]:
         if type(settings[field]) is not int or not 1 <= settings[field] <= limit:
             raise ValueError(f'{field} 请填写 1～{limit} 的整数。')
     if type(settings['context_window']) is not int or settings['context_window'] < 1:
@@ -444,6 +451,9 @@ def needs_cast_refresh(scene, cards):
 
 
 def schedule_scene_redraw(state, scene, *, pending_count=None, rewrite_manual=False):
+    scene.pop('vision_job', None)
+    scene.pop('recommended', None)
+    scene.pop('needs_review', None)
     if rewrite_manual:
         scene.pop('preserve_cast_directions', None)
         if scene.get('manual_prompt'):
@@ -645,6 +655,183 @@ def enqueue(state, scene, count):
         scene['candidates'].append(candidate)
 
 
+def hq_config(settings):
+    flags = {key: settings.get(key, DEFAULTS[key]) for key in ('hq_enabled', 'unload_comfy', 'unload_scorer')}
+    if any(type(value) is not bool for value in flags.values()):
+        raise ValueError('评分或卸载开关无效。')
+    url = settings.get('hq_url', scoring_client.DEFAULT_URL)
+    return {**flags, 'hq_url': scoring_client.normalize(url)}
+
+
+def change_hq(state, values):
+    old = hq_config(state['settings'])
+    new = hq_config({**old, **values})
+    if old['hq_url'] != new['hq_url']:
+        for scene in state['scenes']:
+            for c in scene['candidates']:
+                cache = c.setdefault('scores_by_url', {})
+                if scoring_client.valid(c.get('hq')):
+                    cache[old['hq_url']] = c.pop('hq')
+                restored = cache.pop(new['hq_url'], None)
+                if scoring_client.valid(restored):
+                    c['hq'] = restored
+                if not cache:
+                    c.pop('scores_by_url', None)
+    state['settings'].update(new)
+    state.pop('hq_warning', None)
+    return new
+
+
+def completed_images(scene):
+    return [c for c in scene['candidates'] if c['status'] == 'done' and c.get('file')]
+
+
+def hq_winner(scene):
+    pool = [c for c in completed_images(scene) if current_candidate(scene, c)]
+    if not pool or any(not scoring_client.valid(c.get('hq')) for c in pool):
+        return None
+    # Break ties in favor of the existing selection.
+    return max(pool, key=lambda c: (c['hq'], c['id'] == scene.get('selected')))
+
+
+# Manual backfills and automatic reviews must not unload each other's model.
+SCORING_LOCK = threading.Lock()
+
+
+@contextmanager
+def scoring_batch(folder, settings, warnings, stop=None):
+    config = hq_config(settings)
+    started = False
+
+    def score(filename):
+        nonlocal started
+        if not started and config['unload_comfy']:
+            try:
+                comfy = ComfyAPI({'comfy_url': settings.get('comfy_url', DEFAULTS['comfy_url'])})
+                if comfy.release_if_idle():
+                    # /free only queues the release. Give the worker time to collect caches.
+                    for _ in range(12):
+                        check_cancelled(stop)
+                        time.sleep(0.25)
+                else:
+                    warnings.append('ComfyUI 队列有任务，已跳过卸载。')
+            except (ProviderError, ValueError, OSError) as exc:
+                warnings.append(f'未能释放 ComfyUI 模型，已继续评分。{exc}')
+        check_cancelled(stop)
+        started = True
+        return scoring_client.score(folder, filename, config['hq_url'])
+
+    while not SCORING_LOCK.acquire(timeout=0.25):
+        check_cancelled(stop)
+    try:
+        try:
+            yield score
+        finally:
+            if started and config['unload_scorer']:
+                try:
+                    scoring_client.unload(config['hq_url'])
+                except scoring_client.Unavailable as exc:
+                    warnings.append(f'未能主动卸载评分模型。{exc}')
+    finally:
+        SCORING_LOCK.release()
+
+
+def review_hq(folder, state, stop):
+    scope = state.get('rerender_ids')
+    state.pop('hq_warning', None)
+    config = hq_config(state.get('settings', {}))
+    if not config['hq_enabled']:
+        return
+    scenes = [s for s in state['scenes'] if s['active'] and (scope is None or s['id'] in scope)]
+    scenes = [scene for scene in scenes if sum(
+        current_candidate(scene, image) for image in completed_images(scene)) > 1]
+    if not scenes:
+        return
+    warnings = []
+    with scoring_batch(folder, state.get('settings', {}), warnings, stop) as score:
+        review_scenes(folder, state, scenes, stop, score, warnings)
+    if warnings:
+        state['hq_warning'] = ' '.join(warnings)
+        save(folder, state)
+
+
+def review_scenes(folder, state, scenes, stop, score, warnings):
+    for index, scene in enumerate(scenes, 1):
+        check_cancelled(stop)
+        pending = [c for c in completed_images(scene) if current_candidate(scene, c)
+                   and not scoring_client.valid(c.get('hq'))]
+        if pending:
+            update(folder, state, 'hq', f'正在评分「{scene["title"]}」（{index}/{len(scenes)} 幕）')
+            for candidate in pending:
+                check_cancelled(stop)
+                try:
+                    candidate['hq'] = score(candidate['file'])
+                except scoring_client.Unavailable as exc:
+                    warnings.append(f'{exc} 已保留现有选图，可在全书插图页补评。')
+                    return
+        winner = hq_winner(scene)
+        # Selection of eligible scenes and chapter quotas is handled by select_image.
+        if winner and scene['selected'] and not scene['skipped'] and not scene.get('manual_selection'):
+            scene['selected'] = winner['id']
+        if pending:
+            save(folder, state)
+
+
+def apply_hq(state):
+    if not state.get('settings', {}).get('hq_enabled', True):
+        raise ValueError('请先启用美学评分。')
+    changed = 0
+    for scene in state['scenes']:
+        if not scene['active'] or scene['skipped'] or not scene['selected'] or scene.get('manual_selection'):
+            continue
+        winner = hq_winner(scene)
+        if winner and scene['selected'] != winner['id']:
+            scene['selected'] = winner['id']
+            changed += 1
+    return changed
+
+
+def fill_hq(folder):
+    # Never hold the project lock during HTTP inference. Merge only scores by
+    # immutable image filename so concurrent manual edits cannot be lost.
+    with LOCK:
+        state = read(folder)
+        if folder.name in JOBS or state['status'] != 'ready':
+            raise ValueError('请等生成任务完成后再补评。')
+        config = hq_config(state.get('settings', {}))
+        if not config['hq_enabled']:
+            raise ValueError('请先启用美学评分。')
+        names = [c['file'] for s in state['scenes'] if s['active'] for c in completed_images(s)
+                 if current_candidate(s, c) and not scoring_client.valid(c.get('hq'))]
+    scores = {}
+    warnings = []
+    if names:
+        with scoring_batch(folder, state.get('settings', {}), warnings) as score:
+            for name in names:
+                try:
+                    scores[name] = score(name)
+                except scoring_client.Unavailable as exc:
+                    warnings.append(str(exc))
+                    break
+    warning = ' '.join(warnings)
+    with LOCK:
+        state = read(folder)
+        if folder.name in JOBS or state['status'] != 'ready':
+            raise ValueError('项目已开始生成，请等完成后再补评。')
+        if config != hq_config(state.get('settings', {})):
+            raise ValueError('评分配置已更改，请重新补评。')
+        for scene in state['scenes']:
+            for c in completed_images(scene):
+                if c['file'] in scores:
+                    c['hq'] = scores[c['file']]
+        if warning:
+            state['hq_warning'] = warning
+        else:
+            state.pop('hq_warning', None)
+        save(folder, state)
+    return {'scores': scores, 'warning': warning}
+
+
 def candidate_server(state, comfy, candidate):
     url = candidate.get('comfy_url', comfy.url)
     return comfy if url == comfy.url else ComfyAPI({**state['settings'], 'comfy_url': url})
@@ -750,8 +937,50 @@ def settle_candidate(folder, state, comfy, candidate):
     return False
 
 
+PREVIEW_VIEWS = {
+    'front': 'front view, face and body facing the viewer, looking straight ahead',
+    'left': 'strict side profile, face and body pointing to the left edge of the image',
+    'right': 'strict side profile, face and body pointing to the right edge of the image',
+    'back': 'rear view, back to the viewer, facing away, face hidden',
+}
+
+
+def preview_candidate(settings, card, body):
+    view, seed = body.get('view'), body.get('seed')
+    if not isinstance(view, str) or view not in PREVIEW_VIEWS:
+        raise ValueError('请选择有效的预览角度。')
+    if type(seed) is not int or not 0 <= seed < 2**48:
+        raise ValueError('预览种子无效。')
+    key = body['character']
+    auto_outfit = body['look'] == 'auto'
+    if auto_outfit:
+        closet = wardrobe.empty_closet()
+    else:
+        closet = wardrobe.clean(body['wardrobe'], card.get('original_clothes', []))
+        closet['enabled'] = True
+    cards = {key: {**card, 'override': planner.card_override(body['appearance']), 'wardrobe': closet}}
+    scene = {
+        'cast': [key],
+        # Leave people unset so compose appends one appearance without a numbered cast label.
+        'positive': ('solo, exactly one person standing alone, centered full-body portrait, '
+                     f'{PREVIEW_VIEWS[view]}, standing upright, arms relaxed at sides, '
+                     'single figure filling 85% of the frame height, entire head and both feet visible, '
+                     'plain light background, soft studio lighting'),
+        'negative': ('multiple people, duplicate character, lineup, multiple views, character sheet, '
+                     'split screen, cropped head, cropped feet, text'),
+    }
+    if auto_outfit:
+        scene['clothing'] = {key: {'text': wardrobe_import.preview_outfit_text(body.get('outfit'))}}
+    else:
+        scene['looks'] = wardrobe.manual_looks(scene, cards, {key: body['look']})
+    positive, negative = planner.compose(scene, cards, settings)
+    return {'seed': seed, 'positive': positive, 'negative': negative}
+
+
 def select_image(folder, state, scene):
     previous = scene.get('selection_before_card_redraw')
+    # Only the selection recorded before a card redraw may be replaced here.
+    # Keep its lock until a matching new image is available.
     if scene['skipped'] or (scene['selected'] and scene['selected'] != previous):
         return
     completed = [item for item in scene['candidates'] if item['status'] == 'done' and current_candidate(scene, item)]
@@ -798,6 +1027,7 @@ def select_image(folder, state, scene):
         if occupied >= group['target']:
             return
     scene['selected'] = candidate['id']
+    scene.pop('manual_selection', None)
     scene.pop('selection_before_card_redraw', None)
     save(folder, state)
 
@@ -899,19 +1129,20 @@ def run(folder, key, stop):
                     passed += bool(scene['selected'])
         else:
             write_scene_prompts(folder, state, book, api, redraws)
-            single_scene = state.get('rerender_scope') == 'scene'
+            scope = set(rerender_ids) if rerender_ids is not None else None
             for scene in state['scenes']:
-                if scene['active'] and (not single_scene or scene['id'] in rerender_ids):
+                if scene['active'] and (scope is None or scene['id'] in scope):
                     paint_scene(folder, state, comfy, scene, stop)
-            if single_scene:
-                check_cancelled(stop)
-                state.pop('rerender_ids', None)
-                state.pop('rerender_counts', None)
-                state.pop('rerender_scope', None)
-                state.update(status='ready', operation='idle')
-                update(folder, state, 'complete', '本幕重绘完成，候选图已追加。')
-                return
         check_cancelled(stop)
+        review_hq(folder, state, stop)
+        check_cancelled(stop)
+        if state.get('rerender_scope') == 'scene':
+            state.pop('rerender_ids', None)
+            state.pop('rerender_counts', None)
+            state.pop('rerender_scope', None)
+            state.update(status='ready', operation='idle')
+            update(folder, state, 'complete', '本幕重绘完成，候选图已追加。')
+            return
         update(folder, state, 'export', '正在导出带图 EPUB')
         finished_book(folder, state, book, stop)
     except TaskCancelled:
@@ -981,6 +1212,7 @@ def finish_stop(folder, state, pause):
                     continue
                 if scene['id'] in skipped:
                     scene['skipped'] = True
+                scene.pop('vision_job', None)
                 previous_selection = scene.pop('selection_before_card_redraw', None)
                 if not scene['selected'] and previous_selection:
                     scene['selected'] = previous_selection
@@ -1018,6 +1250,7 @@ def request_stop(folder, state, pause):
 
 
 def start(folder, state, key):
+    state['settings'].pop('vision', None)
     stop = JobStop()
     state['status'] = 'queued'
     update(folder, state, 'queue', '已加入本地任务队列')
@@ -1046,7 +1279,8 @@ def summary(state):
     return {**{key: state[key] for key in ('id', 'chapter_count', 'exports', 'operation')},
             'project_name': state.get('project_name', ''), 'source_format': state.get('source_format', 'epub'),
             'status': status, 'stage': stage, 'message': message, 'progress': progress, 'can_cancel': can_cancel,
-            'can_edit_paused_cards': can_edit_cards, 'can_pause_to_edit': can_pause_to_edit,
+            'can_edit_paused_cards': can_edit_cards,
+            'can_edit_cards': can_edit_cards or (job is None and status == 'ready' and bool(state['cards'])), 'can_pause_to_edit': can_pause_to_edit,
             'can_merge_cards': job is None and status in {'review_cards', 'paused', 'error', 'canceled', 'ready'}
                                and len(state['cards']) > 1,
             'can_edit_prompts': job is None and status != 'imported',
@@ -1071,6 +1305,7 @@ def details(folder, state):
         last_redraw = None
     output = {**summary(state), 'settings': project_settings(state['settings']), 'cards': cards, 'scenes': [],
               'wardrobe_groups': wardrobe.DEFAULT_GROUPS, 'last_redraw': last_redraw}
+    output['hq_warning'] = state.get('hq_warning', '')
     output['settings_source'] = state.get('settings_source', 'initial')
     output['scene_logs'] = diagnostic_files(folder)
     if output['source_format'] == 'txt' and output['status'] == 'imported':
@@ -1097,11 +1332,70 @@ def details(folder, state):
             styling = planner.scene_styling(scene, cards,
                                             replace_plot_clothing=output['settings']['replace_plot_clothing'])
             row['plot_status'] = {key: value['plot'] for key, value in styling.items() if value['plot']}
+        winner = hq_winner(scene) if output['settings']['hq_enabled'] else None
+        row['hq_recommended'] = winner['id'] if winner else None
         output['scenes'].append(row)
     return output
 
 
+def instance_id():
+    return hashlib.sha256(f'{ROOT}\0{DATA}'.encode()).hexdigest()
+
+
+class DesktopServer(ThreadingHTTPServer):
+    def __init__(self, *args, **kwargs):
+        self.instance = instance_id()
+        self.tabs = {}
+        self.deadline = None
+        self.active = 0
+        self.stopping = False
+        self.keep_alive = False
+        super().__init__(*args, **kwargs)
+
+    def touch(self, tab, event):
+        now = time.monotonic()
+        if event == 'close':
+            self.tabs.pop(tab, None)
+        else:
+            self.tabs[tab] = now + 180
+        self.deadline = now + 5
+
+    def service_actions(self):
+        if self.keep_alive or self.stopping or self.deadline is None or not LOCK.acquire(False):
+            return
+        try:
+            now = time.monotonic()
+            self.tabs = {key: expiry for key, expiry in self.tabs.items() if expiry > now}
+            if self.tabs or now < self.deadline or self.active or JOBS or PROJECT_DELETIONS:
+                return
+            self.stopping = True
+        finally:
+            LOCK.release()
+        # shutdown waits for serve_forever, so it must run on another thread.
+        threading.Thread(target=self.shutdown, daemon=True).start()
+
+
 class Handler(BaseHTTPRequestHandler):
+    def dispatch(self, method):
+        if not isinstance(self.server, DesktopServer):
+            return method()
+        with LOCK:
+            if self.server.stopping:
+                return self.json_reply({'error': '程序正在退出。'}, 503)
+            self.server.active += 1
+        try:
+            return method()
+        finally:
+            with LOCK:
+                self.server.active -= 1
+
+    def do_GET(self):
+        self.dispatch(self.get_request)
+
+    def do_POST(self):
+        self.dispatch(self.post_request)
+
+
     def log_message(self, format, *args):
         pass
 
@@ -1111,7 +1405,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header('Content-Length', str(len(content)))
         self.send_header('X-Content-Type-Options', 'nosniff')
         self.send_header('Cache-Control', 'no-store')
-        self.send_header('Content-Security-Policy', "default-src 'self'; frame-ancestors 'none'; form-action 'none'")
+        self.send_header('Content-Security-Policy', "default-src 'self'; img-src 'self' blob:; frame-ancestors 'none'; form-action 'none'")
         self.end_headers()
         self.wfile.write(content)
 
@@ -1141,10 +1435,18 @@ class Handler(BaseHTTPRequestHandler):
         port = self.server.server_port
         return address in {f'127.0.0.1:{port}', f'localhost:{port}'}
 
-    def do_GET(self):
+    def get_request(self):
         if not self.allowed():
             return self.json_reply({'error': '请使用本机地址访问。'}, 403)
         path = urlsplit(self.path).path
+        if path == '/api/instance' and isinstance(self.server, DesktopServer):
+            with LOCK:
+                if self.server.deadline is not None:
+                    self.server.deadline = time.monotonic() + 15
+            return self.json_reply({'instance': self.server.instance})
+        if path == '/' and isinstance(self.server, DesktopServer):
+            with LOCK:
+                self.server.deadline = time.monotonic() + 180
         if path in {'/', '/app.js', '/wardrobe.js', '/style.css'}:
             return self.file_reply(STATIC / ('index.html' if path == '/' else path[1:]))
         if path == '/api/projects':
@@ -1182,11 +1484,16 @@ class Handler(BaseHTTPRequestHandler):
             raise ValueError('请求没有内容或文件超过大小上限。')
         return self.rfile.read(length)
 
-    def do_POST(self):
+    def post_request(self):
         if not self.allowed() or self.headers.get('Origin') not in {None, 'http://' + self.headers.get('Host', '')}:
             return self.json_reply({'error': '请从本机应用页面发起操作。'}, 403)
         path = urlsplit(self.path).path
         try:
+            tab = re.fullmatch(r'/api/tabs/([a-f0-9]{32})/(ping|close)', path)
+            if tab and isinstance(self.server, DesktopServer):
+                with LOCK:
+                    self.server.touch(*tab.groups())
+                return self.json_reply({})
             if path == '/api/import':
                 source_format = {'application/epub+zip': 'epub', 'text/plain': 'txt'}.get(
                     self.headers.get_content_type())
@@ -1196,7 +1503,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self.json_reply(summary(state), 201)
             match = re.fullmatch(
                 r'/api/projects/([a-f0-9]{32})/'
-                r'(start|reset-defaults|resume|pause|cancel|new-task|rename|delete|cards|merge-characters|prompt-settings|workflow|diagnostics|preview-wardrobe|generate-wardrobe|generate|rerender|scene|export)',
+                r'(start|reset-defaults|resume|pause|cancel|new-task|rename|delete|cards|merge-characters|prompt-settings|workflow|diagnostics|preview-character|preview-outfit|preview-wardrobe|generate-wardrobe|generate|rerender|scene|hq|hq-test|hq-settings|apply-hq|export)',
                 path)
             if not match:
                 return self.json_reply({'error': '页面不存在。'}, 404)
@@ -1210,10 +1517,21 @@ class Handler(BaseHTTPRequestHandler):
             key = body.get('key', '')
             if not isinstance(key, str) or len(key) > 4096:
                 raise ValueError('API Key 格式无效。')
+            if action == 'hq-test':
+                try:
+                    return self.json_reply(scoring_client.health(body.get('hq_url')))
+                except scoring_client.Unavailable as exc:
+                    return self.json_reply({'error': str(exc)}, 502)
+            if action == 'hq':
+                if not (folder / 'project.json').is_file():
+                    return self.json_reply({'error': '项目不存在。'}, 404)
+                return self.json_reply(fill_hq(folder))
             if action == 'new-task':
                 return self.new_task(folder)
-            if action == 'generate-wardrobe':
-                return self.generate_wardrobe(folder, body, key.strip())
+            if action == 'preview-character':
+                return self.preview_character(folder, body)
+            if action in {'generate-wardrobe', 'preview-outfit'}:
+                return self.generate_wardrobe(folder, body, key.strip(), preview=action == 'preview-outfit')
             if action == 'delete':
                 return self.delete_project(folder, body)
             with LOCK:
@@ -1225,6 +1543,10 @@ class Handler(BaseHTTPRequestHandler):
                     return self.json_reply(summary(state))
                 if project in JOBS:
                     return self.json_reply({'error': '当前项目还在批量运行。'}, 409)
+                if action == 'hq-settings':
+                    config = change_hq(state, body)
+                    save(folder, state)
+                    return self.json_reply(config)
                 if action == 'reset-defaults':
                     if state['status'] != 'imported':
                         raise ValueError('只能在分析小说前恢复初始设置。')
@@ -1300,7 +1622,21 @@ class Handler(BaseHTTPRequestHandler):
                                                      body.get('resolutions', {}))
                     return self.json_reply(result)
                 elif action in {'cards', 'generate'}:
-                    if action == 'cards' and state['status'] != 'review_cards':
+                    if action == 'cards' and body.get('redraw_changes') is True:
+                        if state['status'] != 'ready':
+                            raise ValueError('请在全书出图完成后使用改卡重绘。')
+                        changed = self.edit_cards(state, body.get('cards', {}))
+                        ids = [scene['id'] for scene in state['scenes']
+                               if scene['active'] and not scene['skipped'] and changed.intersection(scene['cast'])]
+                        if ids:
+                            self.rerender(folder, state, {'ids': ids, 'count': state['settings']['candidate_count']},
+                                          key.strip(), card_edit=True)
+                        else:
+                            save(folder, state)
+                        return self.json_reply({**summary(state), 'redraw_count': len(ids)})
+                    if action == 'cards' and state['status'] == 'ready':
+                        self.edit_cards(state, body.get('cards', {}))
+                    elif action == 'cards' and state['status'] != 'review_cards':
                         self.edit_paused_cards(state, body)
                     else:
                         if state['status'] != 'review_cards':
@@ -1318,6 +1654,13 @@ class Handler(BaseHTTPRequestHandler):
                         start(folder, state, key.strip())
                     else:
                         save(folder, state)
+                elif action == 'apply-hq':
+                    if state['status'] != 'ready':
+                        raise ValueError('请等生成任务完成。')
+                    changed = apply_hq(state)
+                    if changed:
+                        save(folder, state)
+                    return self.json_reply({'changed': changed})
                 elif action == 'scene':
                     self.edit_scene(folder, state, body)
                 elif action == 'rename':
@@ -1395,15 +1738,35 @@ class Handler(BaseHTTPRequestHandler):
             settings = reusable_settings(previous_settings)
         return self.json_reply(summary(create_project(folder, settings)), 201)
 
+    def preview_character(self, folder, body):
+        with LOCK:
+            if folder.name in JOBS:
+                return self.json_reply({'error': '当前项目正在运行，请等待。'}, 409)
+            if not (folder / 'project.json').is_file():
+                return self.json_reply({'error': '项目不存在。'}, 404)
+            state = read(folder)
+        card = self.wardrobe_card(state, body)
+        candidate = preview_candidate(state['settings'], card, body)
+        comfy = ComfyAPI(state['settings'])
+        job = comfy.submit(candidate, 'character-preview', preview=True)
+        deadline = time.monotonic() + 1800
+        while time.monotonic() < deadline:
+            result = comfy.result(job)
+            if result is not None:
+                data, mime = result
+                return self.reply(200, data, mime)
+            time.sleep(.5)
+        raise ProviderError('角色预览等待超时，请检查 ComfyUI 队列。')
+
     def wardrobe_card(self, state, body):
-        if state['status'] != 'review_cards' and not summary(state)['can_edit_paused_cards']:
+        if state['status'] != 'review_cards' and not summary(state)['can_edit_cards']:
             raise ValueError('请在检查角色卡时生成或导入服装。')
         person = body.get('character')
         if not isinstance(person, str) or person not in state['cards']:
             raise ValueError('找不到指定的角色。')
         return state['cards'][person]
 
-    def generate_wardrobe(self, folder, body, key):
+    def generate_wardrobe(self, folder, body, key, *, preview=False):
         with LOCK:
             if not (folder / 'project.json').is_file():
                 return self.json_reply({'error': '项目不存在。'}, 404)
@@ -1420,8 +1783,11 @@ class Handler(BaseHTTPRequestHandler):
         appearance = planner.card_override(body.get('appearance', saved))
         api = TextAPI(settings, key or os.environ.get('OPENAI_API_KEY', ''))
         try:
-            result = wardrobe_import.generate(api, card['name'], appearance, body.get('wardrobe'),
-                                              card.get('original_clothes', []), body.get('preferences', ''))
+            if preview:
+                result = wardrobe_import.design_preview_outfit(api, card['name'], appearance, body.get('previous', []))
+            else:
+                result = wardrobe_import.generate(api, card['name'], appearance, body.get('wardrobe'),
+                                                  card.get('original_clothes', []), body.get('preferences', ''))
         except ProviderError as error:
             if error.status == 401:
                 raise ProviderError(f'文本模型鉴权失败，请检查 API Key 是否与当前 API 地址匹配。{error}', 401) from None
@@ -1472,12 +1838,15 @@ class Handler(BaseHTTPRequestHandler):
         scene = next((item for item in state['scenes'] if item['active'] and item['id'] == body.get('id')), None)
         if scene is None:
             raise ValueError('场景不存在。')
+        if body.get('unlock') is True:
+            scene.pop('manual_selection', None)
         if 'selected' in body:
             image = next((item for item in scene['candidates'] if item['id'] == body['selected']
                           and item['status'] == 'done'), None)
             if image is None:
                 raise ValueError('候选图不存在或尚未完成。')
             scene['selected'], scene['skipped'] = image['id'], False
+            scene['manual_selection'] = True
         if 'skipped' in body:
             scene['skipped'] = bool(body['skipped'])
         self.edit_scene_prompt(state, scene, body)
@@ -1514,14 +1883,14 @@ class Handler(BaseHTTPRequestHandler):
             scene.pop('card_redraw_count')
             scene.pop('preserve_cast_directions', None)
 
-    def rerender(self, folder, state, body, key):
+    def rerender(self, folder, state, body, key, *, card_edit=False):
         if state['status'] != 'ready':
             raise ValueError('请先完成首轮生成或恢复任务。')
         ComfyAPI(state['settings']).require_workflow()
         ids, count = body.get('ids'), body.get('count')
         if not isinstance(ids, list) or not ids or any(not isinstance(scene_id, str) for scene_id in ids) \
-                or type(count) is not int or not 1 <= count <= 16:
-            raise ValueError('请勾选需要重绘的场景，并填写每幕 1～16 张。')
+                or type(count) is not int or not 1 <= count <= 20:
+            raise ValueError('请勾选需要重绘的场景，并填写每幕 1～20 张。')
         scenes = [s for s in state['scenes'] if s['active'] and s['id'] in ids]
         if len(scenes) != len(set(ids)):
             raise ValueError('有一个场景不存在。')
@@ -1559,15 +1928,47 @@ class Handler(BaseHTTPRequestHandler):
             if scene.get('card_redraw_count'):
                 scene['card_redraw_count'] = count
             else:
+                # Even with unchanged prompts, only this batch competes for HQ selection.
+                scene['card_revision'] = scene.get('card_revision', 0) + 1
+                if card_edit and scene['selected']:
+                    scene['selection_before_card_redraw'] = scene['selected']
                 enqueue(state, scene, count)
         state['operation'] = 'rerender'
         start(folder, state, key)
+
+
+def same_instance(port):
+    client = HTTPConnection('127.0.0.1', port, timeout=2)
+    try:
+        client.request('GET', '/api/instance')
+        response = client.getresponse()
+        if response.status != 200:
+            return False
+        data = json.loads(response.read(1024))
+        return isinstance(data, dict) and data.get('instance') == instance_id()
+    except (OSError, HTTPException, ValueError):
+        return False
+    finally:
+        client.close()
+
+
+def serve(server, no_browser):
+    url = f'http://127.0.0.1:{server.server_port}'
+    print(f'EPUB Illustrator is available at {url}', flush=True)
+    if not no_browser:
+        server.deadline = time.monotonic() + 180
+        threading.Timer(0.4, webbrowser.open, args=(url,)).start()
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        os._exit(0)
 
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser()
     parser.add_argument('--port', type=int, default=8767)
     parser.add_argument('--no-browser', action='store_true')
+    parser.add_argument('--keep-alive', action='store_true', help='关闭网页后继续运行')
     parser.add_argument('--data-dir', type=Path, default=DATA)
     args = parser.parse_args()
     DATA = args.data_dir.resolve()
@@ -1579,12 +1980,20 @@ if __name__ == '__main__':
             purge_deleted_project(pending)
         except (OSError, ValueError) as error:
             print(f'待删除的项目文件暂时无法清理（{pending.name}）：{error}', flush=True)
-    server = ThreadingHTTPServer(('127.0.0.1', args.port), Handler)
-    url = f'http://127.0.0.1:{server.server_port}'
-    print(f'EPUB Illustrator is available at {url}', flush=True)
-    if not args.no_browser:
-        threading.Timer(0.4, webbrowser.open, args=(url,)).start()
-    try:
-        server.serve_forever()
-    except KeyboardInterrupt:
-        os._exit(0)
+    # On Windows SO_REUSEADDR can send new requests to stale copies of this app.
+    server = DesktopServer(('127.0.0.1', args.port), Handler, bind_and_activate=False)
+    server.keep_alive = args.keep_alive
+    with server:
+        if os.name == 'nt':
+            server.allow_reuse_address = False
+            server.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        try:
+            server.server_bind()
+            server.server_activate()
+        except OSError as exc:
+            if same_instance(args.port):
+                if not args.no_browser:
+                    webbrowser.open(f'http://127.0.0.1:{args.port}')
+                raise SystemExit(0)
+            raise SystemExit(f'无法监听端口 {args.port}，请检查是否已启动小说插图。{exc}') from exc
+        serve(server, args.no_browser)

@@ -96,6 +96,30 @@
         <label class="plot-replacement" hidden><input name="clear_prompt_skill" type="checkbox"> 移除已保存的 Skill</label>
       </div>
   </template>
+  <template id="scoring-fields">
+    <label class="plot-replacement"><input name="hq_enabled" type="checkbox">启用自动美学评分</label>
+    <label>美学评分 API 地址<input name="hq_url" type="url" required maxlength="400" placeholder="http://127.0.0.1:9934"></label>
+    <p class="hint">默认使用 Waifu Scorer V3，双击 Start-Waifu.bat 启动本地服务。</p>
+    <label class="plot-replacement"><input type="checkbox" name="unload_comfy">评分前释放 ComfyUI 模型和缓存</label>
+    <label class="plot-replacement"><input type="checkbox" name="unload_scorer">整批评分后卸载评分模型</label>
+    <p class="hint">补评也会执行。ComfyUI 队列有任务时跳过释放。评分服务须支持 POST /unload。</p>
+    <p class="hint">评分会发送候选图原文件，可能含提示词等元数据。请填写本机或可信局域网的服务地址。</p>
+    <div class="card-actions">
+      <button type="button" class="test-scoring">测试连接</button>
+      <span role="status" class="hint scoring-status"></span>
+    </div>
+  </template>
+  <dialog id="scoring-dialog" class="panel" aria-labelledby="scoring-title">
+    <form id="scoring-form" class="form-section">
+      <h2 id="scoring-title">美学评分设置</h2>
+      <div id="project-scoring" class="form-section"></div>
+      <p class="hint">仅修改本项目。切换地址会分别保存分数，已有选图保持不变。</p>
+      <div class="card-actions">
+        <button type="button" id="cancel-scoring">取消</button>
+        <button type="submit" class="primary">保存设置</button>
+      </div>
+    </form>
+  </dialog>
   <dialog id="prompt-dialog" class="panel" aria-labelledby="prompt-dialog-title">
     <form id="prompt-settings-form" class="form-section">
       <h2 id="prompt-dialog-title">提示词设置</h2>
@@ -137,6 +161,7 @@
         <p id="project-status" class="project-status" role="status"></p>
       </div>
       <div class="card-actions">
+        <button id="edit-scoring" type="button" hidden>评分设置</button>
         <button id="edit-prompt-settings" type="button" hidden>提示词设置</button>
         <a id="download" class="button primary" hidden>下载带图 EPUB</a>
       </div>
@@ -167,7 +192,7 @@
             <label class="plot-replacement"><input name="allow_empty_scenes" type="checkbox" checked>允许 AI 留空场景</label>
             <p class="hint">缺少合适画面时，允许 AI 少选几幕。未声明留空的缺额会自动补提取一次。</p>
           </div>
-          <label>每幕生成几张候选<input name="candidate_count" type="number" min="1" max="16" value="1" required></label>
+          <label>每幕生成几张候选<input name="candidate_count" type="number" min="1" max="20" value="1" required></label>
           <div id="initial-prompt-fields" class="prompt-fields"></div>
           <label>选场景和画面要求<textarea name="preferences" rows="4" placeholder="请注明世界观、时代和技术水平，也可补充选幕和画面偏好。例如：前工业奇幻背景，旅馆用木框窗，城市用石板路，照明用油灯。"></textarea></label>
           <label>提示词指南 <span class="muted">可选 · MD / TXT</span>
@@ -201,6 +226,7 @@
           </div>
           <p class="hint">1 M = 1,000 K = 100 万 token。分析请求超过设定的上下文比例时分批，预算包含正文、段落编号和指令。</p>
           <label>本地 ComfyUI 地址<input name="comfy_url" type="url" value="http://127.0.0.1:8188" required></label>
+          <div id="initial-scoring" class="form-section"></div>
           <label>ComfyUI API 工作流
             <span class="file-row">
               <span class="button upload"><span data-file-action>选择文件</span><input id="workflow" type="file" accept=".json,application/json"></span>
@@ -262,7 +288,9 @@
     <section id="card-review" hidden>
       <div class="review-heading">
         <div><h2>检查角色卡</h2><p id="card-review-summary" class="hint"></p></div>
-        <button id="merge-review-cards" type="button" hidden>合并角色</button>
+        <div class="card-actions">
+          <button id="merge-review-cards" type="button" hidden>合并角色</button>
+        </div>
       </div>
       <div id="scene-plan" class="panel" hidden>
         <p id="scene-plan-totals"></p>
@@ -278,7 +306,9 @@
           <div class="card-submit panel">
             <label id="card-key-field">API Key <span class="muted">按需填写</span><input id="card-key" type="password" autocomplete="off" spellcheck="false"></label>
             <div class="card-actions">
+              <button id="redraw-changed-cards" type="submit" class="primary" hidden>保存并重绘出场场景</button>
               <button id="save-cards" type="submit" hidden>保存角色卡</button>
+              <button id="resume-without-cards" type="submit" form="resume-form" hidden>不改角色卡，直接继续</button>
               <button id="generate" type="submit" class="primary">开始出图并自动导出</button>
             </div>
             <p id="card-feedback" class="hint" role="status"></p>
@@ -295,10 +325,22 @@
           <button id="export" type="button">导出当前选图</button>
         </div>
       </div>
+      <section class="panel hq-panel">
+        <div>
+          <strong>美学评分</strong>
+          <span id="hq-count" class="hint"></span>
+          <p id="hq-hint" class="hint">每幕最新一批有多张成图时自动评分。单张默认跳过，可手动补评。手动选图会锁定。角色卡重绘成功后，该幕会解除旧图锁定，改选新图。</p>
+          <p id="hq-status" role="status"></p>
+        </div>
+        <div class="card-actions">
+          <button type="button" id="hq-fill">补评缺失图片</button>
+          <button type="button" id="hq-apply" class="primary">全书采用推荐</button>
+        </div>
+      </section>
       <details id="cards-panel" class="panel cards-panel" hidden><summary>角色卡</summary><div id="cards"></div></details>
       <div class="toolbar panel">
         <label>筛选 <select id="scene-filter"><option value="all">全部场景</option><option value="redrawn" hidden>本次重绘的场景</option><option value="selected">已选图片</option><option value="unselected">未选或失败</option><option value="skipped">已跳过</option></select></label>
-        <label>每幕追加 <input id="rerender-count" type="number" min="1" max="16" value="1"></label>
+        <label>每幕追加 <input id="rerender-count" type="number" min="1" max="20" value="1"></label>
         <label>文本 API Key <input id="review-key" type="password" autocomplete="off" spellcheck="false" placeholder="按需填写"></label>
         <button id="rerender" class="primary" type="button" disabled>重绘勾选场景</button>
       </div>

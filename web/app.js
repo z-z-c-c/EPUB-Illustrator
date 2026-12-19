@@ -1,5 +1,26 @@
 'use strict';
 
+// Each tab has its own lease. A reload gets a new ID and a short grace period.
+{
+  const id = crypto.randomUUID().replaceAll('-', '');
+  const endpoint = '/api/tabs/' + id + '/';
+  let timer;
+  function ping() {
+    fetch(endpoint + 'ping', { method: 'POST' }).catch(() => {});
+  }
+  window.addEventListener('pageshow', () => {
+    ping();
+    timer = setInterval(ping, 30000);
+  });
+  window.addEventListener('pagehide', () => {
+    clearInterval(timer);
+    navigator.sendBeacon(endpoint + 'close');
+  });
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden) ping();
+  });
+}
+
 const $ = (id) => document.getElementById(id);
 const settingsForm = $('settings');
 const promptSettingFields = ['prompt_format', 'positive_prefix', 'positive_suffix', 'negative_prefix', 'negative_suffix'];
@@ -19,7 +40,7 @@ let selectedProject = '';
 let polling = null;
 let viewVersion = 0;
 let resumeRequest = null;
-let editingPausedCards = false;
+let editingCards = false;
 let openCardsWhenPaused = null;
 let locked = false;
 
@@ -132,6 +153,76 @@ for (const form of [settingsForm, $('resume-form')]) {
   });
 }
 
+function scoringFields(container) {
+  container.append($('scoring-fields').content.cloneNode(true));
+  const enabled = container.querySelector('[name=hq_enabled]');
+  const url = container.querySelector('[name=hq_url]');
+  const unloadComfy = container.querySelector('[name=unload_comfy]');
+  const unloadScorer = container.querySelector('[name=unload_scorer]');
+  const button = container.querySelector('.test-scoring');
+  const status = container.querySelector('.scoring-status');
+  let version = 0;
+  function sync() {
+    version++;
+    url.disabled = button.disabled = !enabled.checked;
+    unloadComfy.disabled = unloadScorer.disabled = !enabled.checked;
+    status.textContent = '';
+  }
+  enabled.addEventListener('change', sync);
+  url.addEventListener('input', sync);
+  button.addEventListener('click', async () => {
+    if (!url.reportValidity()) return;
+    const request = ++version;
+    button.disabled = true;
+    status.textContent = '正在检测…';
+    try {
+      const info = await http(route(project.id, 'hq-test'), { hq_url: url.value.trim() });
+      if (request === version) status.textContent = '连接成功 · ' + info.model;
+    } catch (error) {
+      if (request === version) status.textContent = error.message;
+    } finally {
+      if (request === version) button.disabled = false;
+    }
+  });
+  return { enabled, url, unloadComfy, unloadScorer, status, sync };
+}
+
+const initialScoring = scoringFields($('initial-scoring'));
+const projectScoring = scoringFields($('project-scoring'));
+$('edit-scoring').addEventListener('click', () => {
+  projectScoring.enabled.checked = project.settings.hq_enabled;
+  projectScoring.url.value = project.settings.hq_url;
+  projectScoring.unloadComfy.checked = project.settings.unload_comfy;
+  projectScoring.unloadScorer.checked = project.settings.unload_scorer;
+  projectScoring.sync();
+  $('scoring-dialog').showModal();
+});
+$('cancel-scoring').addEventListener('click', () => $('scoring-dialog').close());
+$('scoring-form').addEventListener('submit', event => {
+  event.preventDefault();
+  action(async () => {
+    const id = project.id;
+    const { enabled, url, status } = projectScoring;
+    projectScoring.sync();
+    try {
+      const config = await http(route(id, 'hq-settings'), {
+        hq_enabled: enabled.checked,
+        unload_comfy: projectScoring.unloadComfy.checked,
+        unload_scorer: projectScoring.unloadScorer.checked,
+        hq_url: enabled.checked ? url.value.trim() : project.settings.hq_url
+      });
+      if (project?.id === id) Object.assign(project.settings, config);
+    } catch (error) {
+      status.textContent = error.message;
+      return;
+    }
+    $('scoring-dialog').close();
+    if (project.id !== id) return;
+    if (project.status === 'ready') await openProject(id);
+    notice('已保存本项目的美学评分设置。');
+  });
+});
+
 function setup(state) {
   const fields = settingsForm.elements;
   settingsForm.reset();
@@ -140,6 +231,7 @@ function setup(state) {
     if (field?.type === 'checkbox') field.checked = value;
     else if (field && field.type !== 'file') field.value = value;
   }
+  initialScoring.sync();
   showContextWindow(settingsForm, state.settings.context_window, state.settings.context_window_unit);
   syncPromptConcurrency(settingsForm);
   $('initial-key').value = keys.get(state.id) || '';
@@ -170,6 +262,52 @@ function startFeedback(text, error, state = project) {
   }
 }
 
+function usesWaifu(url) {
+  return /^http:\/\/(127\.0\.0\.1|localhost|\[::1\]):9934\/?$/i.test(url);
+}
+
+function updateHqPanel() {
+  const images = project.scenes.flatMap(scene => scene.candidates.filter(c =>
+    c.status === 'done' && c.file && (c.card_revision ?? 0) === (scene.card_revision ?? 0)));
+  const scored = images.filter(c => Number.isFinite(c.hq)).length;
+  $('hq-count').textContent = '最新批次已评分 ' + scored + ' / ' + images.length + ' 张';
+  const enabled = project.settings.hq_enabled;
+  $('hq-hint').hidden = $('hq-apply').hidden = !enabled;
+  $('hq-fill').disabled = !enabled;
+  $('hq-fill').hidden = !enabled || scored === images.length;
+  $('hq-apply').disabled = !project.scenes.some(scene =>
+    scene.hq_recommended && scene.selected && scene.selected !== scene.hq_recommended &&
+    !scene.manual_selection && !scene.skipped);
+  const url = project.settings.hq_url;
+  const service = usesWaifu(url) ? 'Waifu Scorer V3 · ' + url : url;
+  $('hq-status').textContent = enabled ? (project.hq_warning || service) : '自动评分已关闭，保留历史分数。';
+}
+
+function runHq(apply) {
+  return action(async () => {
+    const id = project.id;
+    const status = $('hq-status');
+    const button = $(apply ? 'hq-apply' : 'hq-fill');
+    if (apply && !confirm('将全书未锁定的已选图片换为美学评分推荐，保留手选和已跳过的场景。继续吗？')) return;
+    button.disabled = true;
+    status.textContent = apply ? '正在更新选图…' : '正在补评，首次加载模型需要一些时间…';
+    try {
+      const result = await http(route(id, apply ? 'apply-hq' : 'hq'), {});
+      if (id !== selectedProject) return;
+      await openProject(id);
+      if (id !== selectedProject) return;
+      status.textContent = apply ? '已更新 ' + result.changed + ' 幕，请导出新版 EPUB。'
+        : result.warning || '已补评 ' + Object.keys(result.scores).length + ' 张，原有选择已保留。';
+    } catch (error) {
+      button.disabled = false;
+      status.textContent = error.message;
+    }
+  });
+}
+
+$('hq-fill').addEventListener('click', () => runHq(false));
+$('hq-apply').addEventListener('click', () => runHq(true));
+
 function drawProgress(state) {
   updateProjectEditor(state);
   $('edit-prompt-settings').hidden = !state.can_edit_prompts;
@@ -181,8 +319,9 @@ function drawProgress(state) {
     pausing: '正在暂停任务', canceling: '正在取消任务', canceled: '任务已取消',
     ready: state.stage === 'canceled' ? '重绘已取消' : '已完成批量出图' };
   const stages = { connection: analyzing ? '正在准备分析' : '正在检查 ComfyUI 连接', planning: analyzing ? '正在分析小说' : '正在准备绘图提示词',
-    drawing: '正在生成候选图', export: '正在导出 EPUB' };
+    drawing: '正在生成候选图', hq: '正在进行美学评分', export: '正在导出 EPUB' };
   const active = runningStatuses.includes(state.status);
+
   const canceling = state.status === 'canceling' || cancelRequests.has(state.id);
   const pausing = state.status === 'pausing';
   const stopping = pausing || canceling;
@@ -197,12 +336,15 @@ function drawProgress(state) {
   pause.disabled = pausing;
   pause.textContent = pausing ? '正在暂停…' : '暂停并修改角色卡';
   const editCards = $('edit-paused-cards');
-  editCards.hidden = !state.can_edit_paused_cards || canceling;
-  editCards.textContent = editingPausedCards ? '收起角色卡' : '修改角色卡';
-  editCards.setAttribute('aria-expanded', String(editingPausedCards));
+  const ready = state.status === 'ready';
+  const anchor = ready ? $(editingCards ? 'merge-review-cards' : 'merge-ready-cards') : $('new-task');
+  if (editCards.nextElementSibling !== anchor) anchor.before(editCards);
+  editCards.hidden = !state.can_edit_cards || canceling;
+  editCards.textContent = editingCards ? '收起角色卡' : '修改角色卡';
+  editCards.setAttribute('aria-expanded', String(editingCards));
   $('new-task').hidden = !canStartNew;
-  $('resume-canceled').hidden = !canceled || editingPausedCards;
-  $('job-actions').hidden = cancel.hidden && pause.hidden && editCards.hidden && !canceled && !canStartNew;
+  $('resume-canceled').hidden = !canceled || editingCards;
+  $('job-actions').hidden = cancel.hidden && pause.hidden && (ready || editCards.hidden) && !canceled && !canStartNew;
   $('project-status').textContent = state.status === 'running' ? stages[state.stage] || titles.running : titles[state.status];
   $('project-status').dataset.status = state.status;
   $('job').hidden = state.status === 'imported' || state.status === 'review_cards';
@@ -225,18 +367,19 @@ function draw(state, resetForm = false) {
   if (switchingProject || (state?.status === 'ready' && redraw?.export !== project?.last_redraw?.export)) {
     $('scene-filter').value = redraw?.ids.length ? 'redrawn' : 'all';
   }
-  if (switchingProject || !state?.can_edit_paused_cards) editingPausedCards = false;
+  if (switchingProject || !state?.can_edit_cards) editingCards = false;
   if (state && openCardsWhenPaused === state.id && !runningStatuses.includes(state.status)) {
-    editingPausedCards = state.can_edit_paused_cards;
+    editingCards = state.can_edit_cards;
     openCardsWhenPaused = null;
   }
   project = state;
   $('edit-project').disabled = !state;
   $('import-panel').hidden = !!state;
   $('project-panel').hidden = !state;
+  $('edit-scoring').hidden = !state || state.status === 'imported' || runningStatuses.includes(state.status);
   $('setup').hidden = !state || state.status !== 'imported';
-  $('card-review').hidden = !state || (state.status !== 'review_cards' && !editingPausedCards);
-  $('review').hidden = !state || state.status !== 'ready';
+  $('card-review').hidden = !state || (state.status !== 'review_cards' && !editingCards);
+  $('review').hidden = !state || state.status !== 'ready' || editingCards;
   $('job').hidden = !state;
   if (!state) return;
   $('book-meta').textContent = `${(state.source_format || 'epub').toUpperCase()} · ${projectMetaLabel(state)}`;
@@ -251,8 +394,7 @@ function draw(state, resetForm = false) {
   if (state.status === 'imported' && resetForm) setup(state);
   drawProgress(state);
   const resume = state.status === 'error' || state.status === 'paused';
-  $('resume-form').hidden = !resume && !editingPausedCards;
-  $('resume-job').hidden = editingPausedCards;
+  $('resume-form').hidden = !resume && !(editingCards && state.can_edit_paused_cards);
   $('resume-budget').hidden = !['analyze', 'initial'].includes(state.operation);
   if (resume || state.status === 'canceled') {
     $('resume-key').value = keys.get(state.id) || '';
@@ -264,7 +406,7 @@ function draw(state, resetForm = false) {
     $('resume-context-split-percent').value = state.settings.context_split_percent;
     setPromptConcurrency($('resume-form'), state.settings);
   }
-  if (state.status === 'review_cards' || editingPausedCards) drawCardReview(state);
+  if (state.status === 'review_cards' || editingCards) drawCardReview(state);
   if (state.status === 'ready') {
     $('review-key').value = keys.get(state.id) || '';
     drawReview();
@@ -378,6 +520,174 @@ function readCardEditor(editor) {
   return { traits, tag };
 }
 
+function openCharacterPreview(projectId, key, card, editor, cardKey, paused) {
+  const closet = editor.readWardrobe();
+  const dialog = element('dialog', undefined, 'panel character-preview');
+  dialog.setAttribute('aria-label', '角色预览');
+  const header = element('div', undefined, 'preview-header');
+  header.append(element('h2', characterLabel(card) + ' · 临时预览'), wardrobeButton('关闭', () => dialog.close()));
+  const form = element('form');
+  const fields = element('fieldset');
+  const views = element('div', undefined, 'card-actions');
+  const angles = [['front', '正面'], ['left', '左侧（朝左）'], ['right', '右侧（朝右）'], ['back', '背面']];
+  const checks = angles.map(([value, label]) => {
+    const box = element('input');
+    box.type = 'checkbox';
+    box.checked = value === 'front';
+    const option = element('label');
+    option.append(box, label);
+    views.append(option);
+    return box;
+  });
+  const selected = () => angles.filter((_, index) => checks[index].checked);
+  const count = element('input');
+  Object.assign(count, {type: 'number', min: '1', max: '20', value: '1', required: true});
+  const outfit = element('select');
+  outfit.append(new Option('AI自行设计服装', 'auto'), new Option('散装 · 手动搭配', ''),
+    ...closet.outfits.map(row => new Option('套装 · ' + row.name, row.id)));
+  if (closet.outfits.length) outfit.value = closet.outfits[0].id;
+  outfit.options[1].disabled = !closet.items.length;
+  const controls = element('div', undefined, 'wardrobe-controls');
+  controls.append(wardrobeLabel('服装', outfit), wardrobeLabel('生成组数（1～20）', count));
+  const pieces = element('div', undefined, 'preview-pieces');
+  const choices = [];
+  for (const group of [...project.wardrobe_groups, ...closet.groups]) {
+    const items = closet.items.filter(item => item.group === group.id);
+    if (!items.length) continue;
+    const select = element('select');
+    select.append(new Option('留空', ''), ...items.map(item => new Option(item.prompt, item.id)));
+    choices.push(select);
+    pieces.append(wardrobeLabel(group.label, select));
+  }
+  const details = element('p', '', 'hint');
+  const apiKey = element('input');
+  Object.assign(apiKey, {type: 'password', autocomplete: 'off', placeholder: '按需填写', value: cardKey().value});
+  const keyLabel = wardrobeLabel('文本 API Key', apiKey);
+  controls.append(keyLabel);
+  const designs = [];
+  function showLook() {
+    keyLabel.hidden = outfit.value !== 'auto';
+    const suit = closet.outfits.find(row => row.id === outfit.value);
+    pieces.hidden = !!outfit.value;
+    if (outfit.value === 'auto') {
+      details.textContent = '每组先由文本模型设计一套新服装，同组各角度使用相同服装描述。不读取或修改衣柜。';
+      return;
+    }
+    details.textContent = suit ? closet.items.filter(item => suit.item_ids.includes(item.id))
+      .map(item => item.prompt).join(' · ') : '未选单品时由绘图模型根据角色卡决定着装。';
+  }
+  outfit.onchange = showLook;
+  showLook();
+  fields.append(views, controls, pieces, details);
+  const actions = element('div', undefined, 'card-actions');
+  const start = element('button', '生成预览', 'primary');
+  let stopped = false;
+  const stop = wardrobeButton('停止后续生成', () => {
+    stopped = true;
+    stop.disabled = true;
+    status.textContent = '正在等待当前请求完成…';
+  });
+  stop.hidden = true;
+  const status = element('p', '', 'hint');
+  status.setAttribute('role', 'status');
+  actions.append(start, stop, status);
+  function updateTotal() {
+    const total = selected().length * count.valueAsNumber;
+    start.disabled = !selected().length || !count.validity.valid;
+    start.textContent = start.disabled ? '请选择角度和组数' : '生成预览（' + total + ' 张）';
+  }
+  fields.oninput = updateTotal;
+  updateTotal();
+  form.append(fields, actions);
+  const gallery = element('div', undefined, 'preview-gallery');
+  let groupCount = 0;
+  const urls = [];
+  function clearImages() {
+    gallery.replaceChildren();
+    urls.splice(0).forEach(url => URL.revokeObjectURL(url));
+  }
+  dialog.append(header, element('p', '使用当前未保存的角色卡和项目工作流。同组共用种子，每个角度单独出图。新组追加在下方，关闭后清空预览。', 'hint'), form, gallery);
+  dialog.addEventListener('close', () => {
+    stopped = true;
+    clearImages();
+    dialog.remove();
+  });
+  form.onsubmit = async event => {
+    event.preventDefault();
+    if (fields.disabled || start.disabled) return;
+    const look = outfit.value === 'auto' ? 'auto' : outfit.value ? {outfit_id: outfit.value}
+      : choices.filter(choice => choice.value).map(choice => ({id: choice.value}));
+    const body = {character: key, appearance: readCardEditor(editor), wardrobe: look === 'auto' ? undefined : closet, look};
+    const outfitLabel = outfit.selectedOptions[0].textContent;
+    const requested = selected();
+    const groups = count.valueAsNumber;
+    const total = groups * requested.length;
+    stopped = false;
+    fields.disabled = start.disabled = true;
+    stop.hidden = stop.disabled = false;
+    status.classList.remove('danger-text');
+    let done = 0;
+    try {
+      for (let group = 1; group <= groups && !stopped; group++) {
+        if (look === 'auto') {
+          status.textContent = '正在为第 ' + (groupCount + 1) + ' 组设计服装…';
+          const design = await http(route(projectId, 'preview-outfit'), {
+            character: key, appearance: body.appearance, previous: designs.slice(-20),
+            key: apiKey.value.trim(), settings: paused ? resumeSettings() : {},
+          });
+          if (stopped || !dialog.open) break;
+          body.outfit = design.outfit;
+        }
+        const bits = crypto.getRandomValues(new Uint16Array(3));
+        const seed = bits[0] * 2 ** 32 + bits[1] * 65536 + bits[2];
+        const row = element('div', undefined, 'preview-row');
+        for (const [view, label] of requested) {
+          if (stopped) break;
+          status.textContent = '正在生成 ' + (done + 1) + ' / ' + total + ' · ' + label;
+          const response = await fetch(route(projectId, 'preview-character'), {
+            method: 'POST', headers: {'Content-Type': 'application/json'},
+            body: JSON.stringify({...body, view, seed}),
+          });
+          if (!response.ok) throw new Error((await response.json()).error || '预览失败');
+          const blob = await response.blob();
+          if (!dialog.open) return;
+          if (!row.childElementCount) {
+            groupCount++;
+            gallery.append(element('h3', '第 ' + groupCount + ' 组 · ' + outfitLabel));
+            if (look === 'auto') {
+              designs.push(body.outfit);
+              gallery.append(element('p', body.outfit, 'hint'));
+            }
+            gallery.append(row);
+          }
+          const image = element('img');
+          image.src = URL.createObjectURL(blob);
+          urls.push(image.src);
+          image.alt = label;
+          const enlarge = wardrobeButton('', () => {
+            $('candidate-preview-image').src = image.src;
+            $('candidate-preview-image').alt = label;
+            candidatePreview.showModal();
+          });
+          enlarge.append(image, label);
+          row.append(enlarge);
+          done++;
+        }
+      }
+      status.textContent = (stopped && done < total ? '已停止，完成 ' : '已完成 ') + done + ' / ' + total;
+    } catch (error) {
+      status.classList.add('danger-text');
+      status.textContent = error.message;
+    } finally {
+      stop.hidden = true;
+      fields.disabled = false;
+      updateTotal();
+    }
+  };
+  document.body.append(dialog);
+  dialog.showModal();
+}
+
 function drawCardEditor(key, card, allowRedraw) {
   const editor = element('article', undefined, 'card-editor panel');
   editor.dataset.cardId = key;
@@ -467,7 +777,8 @@ function drawCardEditor(key, card, allowRedraw) {
     editor.append(label);
   }
   const projectId = project.id;
-  const cardKey = () => $(editingPausedCards ? 'resume-key' : 'card-key');
+  const paused = editingCards && project.can_edit_paused_cards;
+  const cardKey = () => $(paused ? 'resume-key' : 'card-key');
   const readAppearance = () => readCardEditor(editor);
   const clothing = buildWardrobeEditor(card, project.wardrobe_groups, {
       apiKey: () => cardKey().value,
@@ -480,12 +791,13 @@ function drawCardEditor(key, card, allowRedraw) {
         keys.set(projectId, keyValue);
         return http(route(projectId, 'generate-wardrobe'), {
           character: key, appearance: readAppearance(), wardrobe, preferences, key: keyValue,
-          settings: editingPausedCards ? resumeSettings() : {},
+          settings: paused ? resumeSettings() : {},
         });
       },
     });
   editor.append(clothing.panel);
   editor.readWardrobe = clothing.read;
+  actions.append(wardrobeButton('预览角色', () => openCharacterPreview(projectId, key, card, editor, cardKey, paused)));
   loadValues(savedCard(card));
   return editor;
 }
@@ -517,7 +829,8 @@ function drawScenePlan(state) {
 
 function drawCardReview(state) {
   const cards = Object.entries(state.cards);
-  const allowRedraw = editingPausedCards && state.operation !== 'analyze';
+  const paused = editingCards && state.can_edit_paused_cards;
+  const allowRedraw = paused && state.operation !== 'analyze';
   let message = '已选场景没有需要审核的角色卡，可以直接出图。';
   if (cards.length) {
     message = '逐条调整外貌特征。';
@@ -525,10 +838,18 @@ function drawCardReview(state) {
   }
   if (allowRedraw) message += '改卡后会重绘该人物的出场场景，旧图保留供对照。';
   drawScenePlan(state);
-  if (!state.scenes.length && !editingPausedCards) message = '没有可绘制的场景。可以调整选幕要求后重新分析。';
+  if (!state.scenes.length && !editingCards) message = '没有可绘制的场景。可以调整选幕要求后重新分析。';
+  const ready = state.status === 'ready';
+  if (ready) message = '修改角色后，重绘该角色出场且未跳过的场景，每幕生成 ' + state.settings.candidate_count +
+    ' 张。多人同幕只重绘一次，新图生成成功后解除该幕旧图的锁定，只从新图中选用。旧图仍可手动选回。';
+  $('redraw-changed-cards').hidden = !ready;
+  $('redraw-changed-cards').disabled = !ready;
+  $('save-cards').textContent = ready ? '仅保存角色卡' : '保存角色卡';
   $('card-review-summary').textContent = message;
-  $('card-key-field').hidden = editingPausedCards;
-  $('generate').textContent = allowRedraw ? '保存并重新生成' : editingPausedCards
+  $('generate').hidden = state.status === 'ready';
+  $('card-key-field').hidden = paused;
+  $('resume-without-cards').hidden = !paused;
+  $('generate').textContent = allowRedraw ? '保存并继续' : editingCards
     ? '保存并继续分析' : '开始出图并自动导出';
   $('card-key').value = keys.get(state.id) || '';
   $('save-cards').hidden = !cards.length;
@@ -559,9 +880,11 @@ function drawReview() {
   const visible = scenes.filter((scene) => filter.value === 'all'
     || (filter.value === 'redrawn' && redrawIds.has(scene.id))
     || (filter.value === 'selected' && scene.selected && !scene.skipped)
+
     || (filter.value === 'unselected' && !scene.selected && !scene.skipped)
     || (filter.value === 'skipped' && scene.skipped));
   $('scenes').replaceChildren(...(visible.length ? visible.map(drawScene) : [element('p', '当前没有场景。', 'hint')]));
+  updateHqPanel();
 }
 
 function drawScene(scene) {
@@ -583,6 +906,9 @@ function drawScene(scene) {
   label.append(checkbox, ' 重绘');
   const skip = element('button', scene.skipped ? '恢复插图' : '跳过此幕');
   skip.addEventListener('click', () => changeScene(id, { id: scene.id, skipped: !scene.skipped }));
+  const latest = scene.candidates.filter(c => c.status === 'done' && c.file &&
+    (c.card_revision ?? 0) === (scene.card_revision ?? 0));
+  const ranked = latest.filter(c => Number.isFinite(c.hq)).map(c => c.hq).sort((a, b) => b - a);
   actions.append(label, skip);
   header.append(heading, actions);
   article.append(header, element('p', scene.text, 'passage'));
@@ -609,12 +935,32 @@ function drawScene(scene) {
         enlarged.src = preview.href;
         candidatePreview.showModal();
       });
-      const choose = element('button', scene.selected === candidate.id && !scene.skipped ? '已选' : `选候选 ${index + 1}`);
-      choose.disabled = scene.selected === candidate.id && !scene.skipped;
-      choose.addEventListener('click', () => changeScene(id, { id: scene.id, selected: candidate.id }));
-      option.append(preview, choose);
+      const selected = scene.selected === candidate.id && !scene.skipped;
+      const best = scene.hq_recommended === candidate.id;
+      const current = (candidate.card_revision ?? 0) === (scene.card_revision ?? 0);
+      const result = element('div', undefined, 'hq-result');
+      let label = current && latest.length > 1 ? '待评分' : '未评分';
+      if (Number.isFinite(candidate.hq)) {
+        label = usesWaifu(project.settings.hq_url)
+          ? 'Waifu ' + (candidate.hq * 10).toFixed(3) + ' / 10'
+          : '美学 ' + (candidate.hq * 100).toFixed(2) + '%';
+      }
+      result.hidden = !project.settings.hq_enabled && !Number.isFinite(candidate.hq);
+      result.append(element('strong', label));
+      if (best) result.append(element('span', '推荐', 'hq-best'));
+      else if (current && scene.hq_recommended && Number.isFinite(candidate.hq)) {
+        result.append(element('span', '第 ' + (ranked.indexOf(candidate.hq) + 1) + ' 名', 'hint'));
+      }
+      const choose = element('button', selected
+        ? (scene.manual_selection ? '已锁定 · 解除锁定' : '已选 · 锁定此图') : '选用候选 ' + (index + 1));
+      choose.type = 'button';
+      choose.addEventListener('click', () => {
+        if (selected && scene.manual_selection) changeScene(id, { id: scene.id, unlock: true }, '已解除锁定，当前选图保持不变。');
+        else changeScene(id, { id: scene.id, selected: candidate.id });
+      });
+      option.append(element('strong', '候选 ' + (index + 1)), preview, result, choose);
       if ((candidate.card_revision ?? 0) !== (scene.card_revision ?? 0)) {
-        option.append(element('p', '旧提示词', 'hint'));
+        option.append(element('p', '历史候选', 'hint'));
       }
     } else {
       option.append(element('p', `候选 ${index + 1} · ${candidate.status === 'failed' ? '生成失败' : '待生成'}`, 'hint'));
@@ -1043,13 +1389,15 @@ $('pause-to-edit').addEventListener('click', () => action(async () => {
   }
 }));
 $('edit-paused-cards').addEventListener('click', () => {
-  if (locked || !project?.can_edit_paused_cards || cancelRequests.has(project.id)) return;
-  editingPausedCards = !editingPausedCards;
-  $('resume-job').hidden = editingPausedCards;
-  $('card-review').hidden = !editingPausedCards;
-  $('resume-form').hidden = !editingPausedCards && project.status === 'canceled';
+  if (locked || !project?.can_edit_cards || cancelRequests.has(project.id)) return;
+  if (editingCards && project.status === 'ready' && Object.keys(cardChanges()).length &&
+      !confirm('放弃尚未保存的角色卡修改并返回审图页吗？')) return;
+  editingCards = !editingCards;
+  $('card-review').hidden = !editingCards;
+  if (project.status === 'ready') $('review').hidden = editingCards;
+  else $('resume-form').hidden = !editingCards && project.status === 'canceled';
   drawProgress(project);
-  if (editingPausedCards) drawCardReview(project);
+  if (editingCards) drawCardReview(project);
 });
 function cardChanges() {
   return Object.fromEntries([...$('card-editors').children].flatMap((editor) => {
@@ -1150,30 +1498,35 @@ $('card-form').addEventListener('submit', (event) => {
   action(async () => {
     const { id } = project;
     const generate = event.submitter?.id === 'generate';
-    const paused = editingPausedCards;
+    const redrawChanges = event.submitter?.id === 'redraw-changed-cards';
+    const paused = editingCards && project.can_edit_paused_cards;
     const editors = Array.from($('card-editors').children);
     const cards = cardChanges();
     const redrawCards = editors.filter((editor) => editor.querySelector('[data-redraw-card]')?.checked)
       .map((editor) => editor.dataset.cardId);
     const feedback = $('card-feedback');
-    if (paused && generate && project.operation !== 'analyze' && !Object.keys(cards).length && !redrawCards.length
-        && !project.scenes.some((scene) => scene.card_redraw_count && !scene.skipped)) {
-      feedback.textContent = '请修改角色卡或勾选要重绘的角色。';
-      feedback.classList.add('error');
-      return;
-    }
+    const hasEdits = Object.keys(cards).length > 0 || redrawCards.length > 0;
     const key = $(paused ? 'resume-key' : 'card-key').value.trim();
     keys.set(id, key);
     const fields = $('card-fields');
     fields.disabled = true;
     feedback.classList.remove('error');
-    feedback.textContent = generate ? '正在提交出图任务…' : '正在保存角色卡…';
+    feedback.textContent = redrawChanges ? '正在保存并安排重绘…' : !generate ? '正在保存角色卡…' : paused ? '正在继续任务…' : '正在提交出图任务…';
     try {
-      const body = { cards, key, redraw_cards: redrawCards };
+      const body = { cards, key, redraw_cards: redrawCards, redraw_changes: redrawChanges };
       if (paused && generate) {
-        await submitResume(id, { ...body, settings: resumeSettings() });
+        await submitResume(id, { ...(hasEdits ? body : { key }), settings: resumeSettings() });
       } else {
-        await http(route(id, generate ? 'generate' : 'cards'), body);
+        const result = await http(route(id, generate ? 'generate' : 'cards'), body);
+        if (project.status === 'ready') {
+          editingCards = false;
+          if (result.redraw_count) {
+            marked.clear();
+            notice('角色卡已保存，已安排重绘 ' + result.redraw_count + ' 幕。');
+          } else {
+            notice(redrawChanges ? '已保存，没有需要重绘的出场场景。' : '角色卡已保存。');
+          }
+        }
         if (!cancelRequests.has(id)) await openProject(id);
         if (!generate) feedback.textContent = paused && project.operation !== 'analyze'
           ? '角色卡已保存。恢复任务时会重绘已安排的场景。' : '角色卡已保存。';
@@ -1213,17 +1566,19 @@ async function submitResume(id, body) {
 
 $('resume-form').addEventListener('submit', (event) => {
   event.preventDefault();
-  if (editingPausedCards) return;
   action(async () => {
+    if (editingCards && (Object.keys(cardChanges()).length ||
+        $('card-editors').querySelector('[data-redraw-card]:checked')) &&
+        !confirm('放弃本次未保存的角色卡修改和重绘勾选，按已保存的内容继续任务吗？')) return;
     const { id } = project;
     const key = $('resume-key').value.trim();
     keys.set(id, key);
-    const button = $('resume-job');
-    button.disabled = true;
+    const buttons = [$('resume-job'), $('resume-without-cards')];
+    for (const button of buttons) button.disabled = true;
     try {
       await submitResume(id, { key, settings: resumeSettings() });
     } finally {
-      button.disabled = false;
+      for (const button of buttons) button.disabled = false;
     }
   });
 });

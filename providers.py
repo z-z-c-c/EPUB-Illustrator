@@ -428,13 +428,26 @@ class ComfyAPI:
         self.require_workflow()
         self.get('/system_stats')
 
-    def submit(self, candidate, label):
+    def submit(self, candidate, label, *, preview=False):
         self.require_workflow()
         workflow = copy.deepcopy(self.workflow)
         for node, prompt in zip(self.prompt_nodes, (candidate['positive'], candidate['negative'])):
             workflow[node]['inputs']['text'] = prompt
         workflow[self.sampler]['inputs'][self.seed_field] = candidate['seed']
-        workflow[self.save]['inputs']['filename_prefix'] = label
+        if preview:
+            # Only resize the sampler's own empty latent, never linked dimensions or source images.
+            latent = workflow[self.sampler]['inputs'].get('latent_image')
+            if isinstance(latent, list) and latent:
+                node = workflow.get(str(latent[0]), {})
+                inputs = node.get('inputs', {})
+                if (node.get('class_type') in {'EmptyFlux2LatentImage', 'EmptySD3LatentImage', 'EmptyLatentImage'}
+                        and all(type(inputs.get(k)) is int for k in ('width', 'height'))):
+                    inputs.update(width=768, height=1152)
+            # PreviewImage writes to ComfyUI's temporary directory only.
+            images = workflow[self.save]['inputs']['images']
+            workflow[self.save] = {'class_type': 'PreviewImage', 'inputs': {'images': images}}
+        else:
+            workflow[self.save]['inputs']['filename_prefix'] = label
         submitted = request(self.url + '/prompt', {'prompt': workflow}, local=True, timeout=30)
         if not isinstance(submitted.get('prompt_id'), str):
             raise ProviderError('ComfyUI 没有返回任务编号。')
@@ -474,6 +487,17 @@ class ComfyAPI:
         if data.startswith(b'\xff\xd8\xff'):
             return data, 'image/jpeg'
         raise ProviderError('SaveImage 返回的文件不是 PNG 或 JPEG。', status=422)
+
+    def release_if_idle(self):
+        queue = request(self.url + '/queue', local=True, timeout=5)
+        if not isinstance(queue, dict) or any(not isinstance(queue.get(key), list)
+                                              for key in ('queue_running', 'queue_pending')):
+            raise ProviderError('无法确认绘图队列状态。')
+        if queue['queue_running'] or queue['queue_pending']:
+            return False
+        request(self.url + '/free', {'unload_models': True, 'free_memory': True},
+                binary=True, local=True, timeout=5)
+        return True
 
     def pending(self, prompt_id):
         queue = self.get('/queue')
