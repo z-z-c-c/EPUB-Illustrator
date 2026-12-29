@@ -52,6 +52,46 @@ class CharacterPreviewTests(unittest.TestCase):
             self.assertNotIn('green shirt', text)
         self.assertEqual(original, self.card)
 
+    def test_no_outfit_adds_literal_prompt_without_wardrobe(self):
+        self.card['wardrobe'] = {**self.closet, 'enabled': True}
+        self.body.pop('wardrobe')
+        self.body['look'] = 'none'
+        for view in app.PREVIEW_VIEWS:
+            with self.subTest(view=view):
+                self.body['view'] = view
+                candidate = self.candidate()
+                self.assertTrue(candidate['positive'].endswith('silver hair, 无服装'))
+                self.assertNotIn('green shirt', candidate['positive'])
+                self.assertNotIn('无服装', candidate['negative'])
+
+    def test_nonhuman_body_preview_uses_full_silhouette(self):
+        self.body['appearance'].update(body_form='drifting cloud with horns', form_kind='nonhumanoid',
+                                       clothing_policy='none')
+        self.body['look'] = 'none'
+        candidate = self.candidate()
+        positive = candidate['positive']
+        self.assertEqual(candidate['preview_size'], (1024, 1024))
+        self.assertIn('view from the front', positive)
+        self.assertLess(positive.index('drifting cloud with horns, silver hair, 无服装'),
+                        positive.index('full silhouette in frame'))
+        self.assertNotIn('reference object', positive)
+        self.assertNotIn('both feet', positive)
+        self.body['view'] = 'left'
+        self.assertIn('view from the left', self.candidate()['positive'])
+        self.body['body_preview'] = False
+        standard = self.candidate()
+        self.assertIn('both feet', standard['positive'])
+        self.assertNotIn('preview_size', standard)
+
+    def test_group_preview_uses_the_unsaved_subject_kind(self):
+        self.body.update(subject_kind='group', view='back', look='none')
+        result = self.candidate()
+        self.assertIn('view from behind, whole group together in frame', result['positive'])
+        self.assertIn('group, #alice, silver hair', result['positive'])
+        self.assertNotIn('exactly one person', result['positive'])
+        self.assertNotIn('multiple people', result['negative'])
+        self.assertNotIn('subject_kind', self.card)
+
     def test_preview_design_avoids_duplicates(self):
         def ask(system, payload, validate):
             self.assertEqual(payload['previous'], ['blue suit'])
@@ -65,6 +105,20 @@ class CharacterPreviewTests(unittest.TestCase):
             result = app.wardrobe_import.design_preview_outfit(
                 app.TextAPI(app.DEFAULTS, ''), 'Alice', self.body['appearance'], ['blue suit'])
         self.assertEqual(result['outfit'], 'red jacket, gray pants, black boots')
+
+    def test_preview_design_lets_a_group_keep_a_uniform(self):
+        previous = ['深蓝制服外套']
+        with patch.object(app.TextAPI, 'ask') as ask:
+            def return_uniform(system, payload, validate):
+                self.assertEqual(payload['subject_kind'], 'group')
+                self.assertIn('自行判断成员各自穿衣还是统一着装', system)
+                self.assertNotIn('只给一套确定的穿搭', system)
+                return validate({'outfit': previous[0]})
+
+            ask.side_effect = return_uniform
+            result = app.wardrobe_import.design_preview_outfit(
+                app.TextAPI(app.DEFAULTS, ''), '宫廷卫队', self.body['appearance'], previous, subject_kind='group')
+        self.assertEqual(result, {'outfit': previous[0]})
 
     def test_separates_and_invalid_options(self):
         self.body['look'] = [dict(id='a' * 32)]
@@ -93,6 +147,11 @@ class CharacterPreviewTests(unittest.TestCase):
             self.assertEqual(graph['3']['inputs']['cfg'], 1)
             self.assertEqual(graph['6']['inputs'], dict(width=768, height=1152, batch_size=1))
             self.assertEqual(workflow['4']['class_type'], 'SaveImage')
+            self.body['body_preview'] = True
+            api.submit(self.candidate(), 'preview-body', preview=True)
+            graph = send.call_args.args[1]['prompt']
+            self.assertEqual(graph['6']['inputs'], dict(width=1024, height=1024, batch_size=1))
+            self.body['body_preview'] = False
             api.submit(self.candidate(), 'normal')
             self.assertEqual(send.call_args.args[1]['prompt']['4']['inputs']['filename_prefix'], 'normal')
             self.assertEqual(send.call_args.args[1]['prompt']['6']['inputs'], dict(width=1024, height=1024, batch_size=1))

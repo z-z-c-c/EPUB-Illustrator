@@ -104,10 +104,11 @@ class ReadyCardsTest(unittest.TestCase):
             scene['selected'] = old['id']
             self.assertEqual(app.apply_hq(saved), 1)
             self.assertEqual(scene['selected'], best['id'])
-            for scope in ('batch', 'scene'):
+            for scope, score in [('batch', False), ('scene', True)]:
                 with patch.object(app, 'ComfyAPI'), patch.object(app, 'start'):
                     app.Handler.rerender(object.__new__(app.Handler), folder, saved,
-                                         {'scope': scope, 'ids': ['both'], 'count': 1}, '')
+                                         {'scope': scope, 'ids': ['both'], 'count': 1, 'score': score}, '')
+                self.assertIs(saved['rerender_score'], score)
                 self.assertIsNone(app.hq_winner(scene))
                 latest = scene['candidates'][-1]
                 latest.update(status='done', file='latest.png', hq=.1)

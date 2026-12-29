@@ -5,8 +5,9 @@
 ## 选画面和用词
 
 - **语言**跟随项目中的用户要求。原指南建议优先用英文，也支持中文。画面里的招牌、便签等文字按场景需要保留原语言和字面内容。
-- **全景**先写地点、时代、景别和主光，再补最能帮助读懂场景的物件、轮廓和色彩。需要表现前工业城镇时，可用木框窗、石板街和旧石塔等可见细节。
-- **构图**用左侧、右侧、前景、中景和背景说明元素关系。用门框、桌沿、道路等实物作参照。多人互动时，按角色分别写位置、朝向、动作和视线，使用请求给出的 `Person N` 指明互动对象。
+- **全景**先写地点、时代、景别和主光，再补最能帮助读懂场景的物件、轮廓和色彩。沿用 `visual_context` 中有原文依据的信息。需要表现前工业城镇时，可用木框窗、石板街和旧石塔等可见细节。
+- **构图**用左侧、右侧、前景、中景和背景说明元素关系。用门框、桌沿、道路等实物作参照。按当次 `cast` 的出镜 ID 分别写位置、朝向、动作和视线，使用请求给出的 `Person N` 指明互动对象。共用角色卡的多个个体分别安排可辨的站位。
+- **非人形主体**根据角色卡描述安排姿态。可用相邻人物或物体表现尺度，例如巨型主体的肩部齐石拱门上沿。身体没有明确朝向或主体没有头部时，相应的镜头角度填 `not applicable`。
 - **画风**用可见特征描述，例如柔和的边缘、干净的线条、平涂色块或偏低饱和的色彩。固定质量词、画师词和画风前后缀可在项目设置填写。
 - **负向**结合本幕选几项可见问题。原指南中的 `bad anatomy`、`watermark` 和 `jpeg artifact` 可按需使用。多人交接场景可补 `fused hands` 或 `duplicate props`，有招牌的场景可补 `extra text` 或 `misspelled lettering`。
 
@@ -14,11 +15,11 @@
 
 | 项目风格 | 字段短例 |
 | --- | --- |
-| Danbooru 风格 | 共享 `positive` 写 `wide shot, wet stone street, wooden window frame, distant stone tower, soft overcast light`。人物 `position` 写 `left foreground, back to camera`。用逗号隔开短标签，难以用标签说明的互动可用短语。 |
+| Danbooru 风格 | 共享 `positive` 写 `wide shot, wet stone street, wooden window frame, distant stone tower, soft overcast light`。人物 `position` 写 `left foreground`，身体与头部朝向分别填 `camera_view` 和 `head_view`。用逗号隔开短标签，难以用标签说明的互动可用短语。 |
 | 高质量图文对齐 | 共享 `positive` 写 `A wet stone street leads toward an old tower, framed by a wooden window.`。人物 `action` 写 `Turns toward Person 2 and points at the tower.`。 |
 | 结构化摘要 | 在共享 `positive` 内按行写，例如 `Setting: wet stone street and old tower`、`Camera: wide shot through a wooden window`、`Lighting: soft overcast light`。人物仍按各自的字段描述。 |
 
-把共享环境、镜头和光线放进 `positive`。把人物专属的站位、动作和普通道具写进该角色的 `position`、`action` 和 `props`。关键道具、需要模型补写的普通服装和 AI 衣柜选择使用程序要求的专用字段。人物标签、固定外貌、选定服装和固定前后缀由程序拼接，示例只写本幕新增的画面信息。
+把共享环境、景别和光线放进 `positive`。把人物专属的角度、站位、动作和普通道具写进对应字段。关键道具、普通服装和衣柜选择按当次请求填写。采用「仅用原文或指定穿戴」时，补写的服装要带本幕原文依据。开启服装排除时，按最终构图区分穿着但在画外、实际没穿和不确定的单品。人物标签、固定外貌、选定服装和固定前后缀由程序拼接，示例只写本幕新增的画面信息。
 
 ## 画面里需要出现文字时
 

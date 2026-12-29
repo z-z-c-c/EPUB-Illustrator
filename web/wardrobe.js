@@ -326,13 +326,14 @@ function buildWardrobeEditor(card, defaults, importOptions) {
     const groups = new Map([...defaults, ...draft.groups].map((group) => [group.id, group]));
     const names = new Map([...groups.values()].map((group) => [groupKey(group.label), group]));
     const ids = new Set(draft.items.map((item) => item.id));
+    const created = new Set();
+    const findGroup = (item) => groups.get(item.group) || (item.group_label && names.get(groupKey(item.group_label)));
     let added = 0;
-    let addedGroups = 0;
     let remaining = 0;
     for (const item of items) {
       if (ids.has(item.id)) continue;
       const key = item.group_label ? groupKey(item.group_label) : '';
-      let group = groups.get(item.group) || (key && names.get(key));
+      let group = findGroup(item);
       const description = signature({ ...item, group: group?.id || item.group });
       if (existing.has(description)) continue;
       if (added >= capacity || (!group && (!key || draft.groups.length >= 16))) {
@@ -344,16 +345,49 @@ function buildWardrobeEditor(card, defaults, importOptions) {
         draft.groups.push(group);
         groups.set(group.id, group);
         names.set(key, group);
-        addedGroups += 1;
+        created.add(group.id);
       }
       existing.add(description);
       ids.add(item.id);
-      draft.items.push({ ...item, group: group.id });
+      draft.items.push({ id: item.id, group: group.id, prompt: item.prompt, source: item.source, anchor: item.anchor });
       expanded.add(group.id);
       added += 1;
     }
+    const originalNames = new Map();
+    for (const item of items) {
+      const group = findGroup(item);
+      if (group && item.group_label) originalNames.set(groupKey(item.group_label), group);
+    }
+    const applied = [];
+    const existingPairs = [];
+    const unmatched = [];
+    const seenPairs = new Set();
+    for (const item of items) {
+      const source = findGroup(item);
+      for (const target of item.group_conflicts || []) {
+        const key = groupKey(target);
+        const other = groups.get(key) || originalNames.get(key) || names.get(key);
+        const pair = [source?.id || groupKey(item.group_label || item.group), other?.id || key].sort().join('/');
+        if (seenPairs.has(pair)) continue;
+        seenPairs.add(pair);
+        const label = `「${source?.label || item.group_label}」与「${other?.label || target}」`;
+        if (!source || !other) {
+          unmatched.push(label);
+          continue;
+        }
+        if (source === other || source.conflicts.includes(other.id) || other.conflicts.includes(source.id)) continue;
+        // A single stored direction is enough. Keep existing groups editable by the user.
+        if (created.has(source.id)) source.conflicts.push(other.id);
+        else if (created.has(other.id)) other.conflicts.push(source.id);
+        else {
+          existingPairs.push(label);
+          continue;
+        }
+        applied.push(label);
+      }
+    }
     if (added) drawGroups();
-    return { added, addedGroups, remaining };
+    return { added, addedGroups: created.size, remaining, applied, existingPairs, unmatched };
   }
 
   function createGroup(label = '') {
@@ -376,6 +410,60 @@ function buildWardrobeEditor(card, defaults, importOptions) {
     } else {
       groupRow.querySelector('textarea').focus();
     }
+  }
+
+  function confirmOutfitDelete(outfit) {
+    const dialog = element('dialog', undefined, 'panel outfit-delete-dialog');
+    const title = element('h3', '删除「' + (outfit.name || '新套装') + '」');
+    dialog.setAttribute('aria-label', title.textContent);
+    const select = element('select');
+    select.append(new Option('仅删除套装', 'outfit'),
+      new Option('删除套装及未被其他套装引用的单品', 'unused'),
+      new Option('删除套装及全部单品', 'all'));
+    const others = draft.outfits.filter((row) => row !== outfit);
+    const shared = new Set(others.flatMap((row) => row.item_ids));
+    const selected = new Set(outfit.item_ids);
+    const impact = element('div', undefined, 'outfit-delete-impact');
+    function showImpact() {
+      const affected = others.filter((row) => row.item_ids.some((id) => selected.has(id)));
+      impact.replaceChildren();
+      if (select.value === 'all') {
+        impact.append(element('p', affected.length ? '同时影响以下套装' : '其他套装未引用这些单品。'));
+        if (affected.length) {
+          const list = element('ul');
+          for (const row of affected) {
+            const empty = row.item_ids.every((id) => selected.has(id));
+            list.append(element('li', (row.name || '未命名套装') + (empty ? '（将变空，请补齐或删除）' : '')));
+          }
+          impact.append(list);
+        }
+      }
+      return affected;
+    }
+    select.addEventListener('change', showImpact);
+    const actions = element('div', undefined, 'card-actions');
+    actions.append(wardrobeButton('取消', () => dialog.close()), wardrobeButton('确认删除', () => {
+        const ids = new Set([...selected].filter((id) => select.value === 'all' ||
+          (select.value === 'unused' && !shared.has(id))));
+        draft.outfits = others;
+        draft.items = draft.items.filter((item) => !ids.has(item.id));
+        for (const row of others) row.item_ids = row.item_ids.filter((id) => !ids.has(id));
+        for (const [key, entry] of newEntryDrafts) {
+          if (ids.has(entry.itemId)) newEntryDrafts.delete(key);
+        }
+        if (ids.size) {
+          removedItem = null;
+          undoDelete.hidden = true;
+        }
+        expandedOutfits.delete(outfit.id);
+        newGroupDrafts.delete(outfit.id);
+        dialog.close();
+        drawGroups();
+      }));
+    dialog.append(title, wardrobeLabel('删除范围', select), impact, actions);
+    dialog.addEventListener('close', () => dialog.remove(), { once: true });
+    document.body.append(dialog);
+    dialog.showModal();
   }
 
   function deleteOutfitItem(item, outfit, group) {
@@ -722,15 +810,20 @@ function buildWardrobeEditor(card, defaults, importOptions) {
       feedback.textContent = '已有分析结果中未找到该角色有明确原文依据的服装。';
       return;
     }
-    const { added, addedGroups, remaining } = mergeOriginals(originals);
+    const { added, addedGroups, remaining, applied, existingPairs, unmatched } = mergeOriginals(originals);
+    const messages = [];
     if (added) {
-      feedback.textContent = `已将 ${added} 件原作单品填入衣柜。`;
-      if (addedGroups) feedback.textContent += ` 已创建 ${addedGroups} 个服装组。`;
-      feedback.textContent += ' 保存角色卡后即可用于出图。';
-      if (remaining) feedback.textContent += ` 已达衣柜条目或分组上限，还有 ${remaining} 件未加入。`;
-    } else {
-      feedback.textContent = remaining ? '已达衣柜条目或分组上限，请腾出空间后再整理。' : '已提取的原作单品都在衣柜里。';
+      messages.push(`已将 ${added} 件原作单品填入衣柜。`);
+      if (addedGroups) messages.push(`已创建 ${addedGroups} 个服装组。`);
+      if (applied.length) messages.push(`已添加${applied.join('、')}的互斥关系。`);
+      messages.push('保存角色卡后即可用于出图。');
+    } else if (!remaining) {
+      messages.push('已提取的原作单品都在衣柜里。');
     }
+    if (remaining) messages.push(`已达衣柜条目或分组上限，还有 ${remaining} 件未加入。`);
+    if (existingPairs.length) messages.push(`${existingPairs.join('、')}涉及已有组，可在「与其他组互斥」确认。`);
+    if (unmatched.length) messages.push(`${unmatched.join('、')}尚有服装组未匹配，已保留互斥建议。`);
+    feedback.textContent = messages.join(' ');
   });
   const addGroup = wardrobeButton('添加互斥组', () => {
     createGroup();
@@ -798,12 +891,7 @@ function buildWardrobeEditor(card, defaults, importOptions) {
       const notes = wardrobeField('textarea', outfit.notes, '', (value) => { outfit.notes = value; });
       const fields = element('div', undefined, 'outfit-fields');
       section.append(heading, wardrobeLabel('套装名称', name), wardrobeLabel('适用场景（可选）', notes),
-        outfitGroupCreator(outfit), fields, wardrobeButton('删除套装', () => {
-          draft.outfits = draft.outfits.filter((row) => row !== outfit);
-          expandedOutfits.delete(outfit.id);
-          newGroupDrafts.delete(outfit.id);
-          drawOutfits();
-        }));
+        outfitGroupCreator(outfit), fields, wardrobeButton('删除套装', () => confirmOutfitDelete(outfit)));
       const controls = new Map();
       function updateConflicts() {
         const selectedGroups = new Set(draft.items.filter((item) => outfit.item_ids.includes(item.id))
@@ -957,7 +1045,7 @@ function buildWardrobeEditor(card, defaults, importOptions) {
   }
 
   drawGroups();
-  return { panel, read: readDraft };
+  return { panel, controls, read: readDraft };
 }
 
 function describeLooks(looks, cards, clothing) {
@@ -975,9 +1063,15 @@ function describeLooks(looks, cards, clothing) {
 }
 
 function plotStatus(item) {
-  if (item.status === 'applied') return item.removed.length ? `已替换${item.removed.join('、')}` : '已采用';
+  if (item.status === 'applied') {
+    if (item.kind === 'removed') return '已从本幕穿着移除';
+    if (item.visible === false) return '已采用 · 不入镜';
+    const applied = item.removed.length ? `已替换${item.removed.join('、')}` : '已采用';
+    return item.temporary_group ? `${applied} · 本幕临时组「${item.temporary_group.label}」` : applied;
+  }
   return { disabled: '已停用', unverified: '原文依据未核实，确认后可勾选采用',
     unmapped: '待选择服装组', conflict: '与另一件剧情穿戴互斥',
+    group_conflicts_unknown: '临时服装组的互斥关系待确认，请选择已有服装组',
     wardrobe_conflict: '与本幕服装冲突，自动替换已关闭',
     ungrouped_clothing: '本幕服装是自由文本，请先在「本幕搭配」中按组编辑' }[item.status] || '';
 }
@@ -993,17 +1087,21 @@ function buildPlotEditor(items, status, groups) {
   function addRow(item) {
     const row = element('div', undefined, 'wardrobe-group');
     const kind = element('select');
-    kind.append(new Option('穿戴（参与服装组互斥）', 'worn'), new Option('手持道具', 'held'),
-      new Option('独立配饰（可同时佩戴）', 'independent'));
+    kind.append(new Option('穿戴（参与服装组互斥）', 'worn'), new Option('手持或离身道具', 'held'),
+      new Option('独立配饰（可同时佩戴）', 'independent'), new Option('移除该组穿着', 'removed'));
     kind.value = item.kind;
     const prompt = wardrobeField('textarea', item.prompt || '', '');
     prompt.maxLength = 160;
     const group = element('select');
-    group.append(new Option('待选择', ''), ...groups.map((item) => new Option(item.label, item.id)));
-    group.value = status.get(item.id)?.resolved_group || (groups.some((row) => row.id === item.group) ? item.group : '');
+    const current = status.get(item.id);
+    const groupName = current?.temporary_group ? `本幕临时组 · ${current.temporary_group.label}` : '待选择';
+    group.append(new Option(groupName, ''), ...groups.map((item) => new Option(item.label, item.id)));
+    const resolved = current?.resolved_group || item.group;
+    group.value = groups.some((row) => row.id === resolved) ? resolved : '';
     const groupLabel = wardrobeLabel('服装组', group);
-    groupLabel.hidden = kind.value !== 'worn';
-    kind.addEventListener('change', () => { groupLabel.hidden = kind.value !== 'worn'; });
+    const showGroup = () => { groupLabel.hidden = !['worn', 'removed'].includes(kind.value); };
+    showGroup();
+    kind.addEventListener('change', showGroup);
     const enabled = element('input');
     enabled.type = 'checkbox';
     enabled.checked = item.enabled !== false;
@@ -1021,7 +1119,7 @@ function buildPlotEditor(items, status, groups) {
     readers.set(row, () => {
       const output = { kind: kind.value, prompt: prompt.value.trim(), enabled: enabled.checked };
       if (item.id) output.id = item.id;
-      if (kind.value === 'worn') {
+      if (['worn', 'removed'].includes(kind.value)) {
         output.group = group.value;
         if (!group.value && item.group_label) output.group_label = item.group_label;
       }
@@ -1043,6 +1141,7 @@ function buildPlotEditor(items, status, groups) {
 
 function buildSceneWardrobe(scene, cards, defaults) {
   const panel = element('div', undefined, 'scene-wardrobe');
+  const adjustmentReaders = new Map();
   const editors = scene.cast.map((key) => {
     const card = cards[key];
     const closet = card.wardrobe || blankWardrobe();
@@ -1055,6 +1154,17 @@ function buildSceneWardrobe(scene, cards, defaults) {
     const details = element('details', undefined, 'wardrobe-group');
     details.append(element('summary', card.name + '的本幕搭配'));
     const choices = element('div', undefined, 'scene-look-options');
+    const view = element('div', undefined, 'scene-look-options');
+    const savedDecisions = new Map(Object.entries(scene.manual_wardrobe_adjustments?.[key] || {}));
+    const decisions = new Map(savedDecisions);
+    const suggested = scene.wardrobe_status?.[key] || {};
+    adjustmentReaders.set(key, () => {
+      if (decisions.size === savedDecisions.size && [...decisions].every(([id, state]) =>
+        savedDecisions.get(id) === state)) return [];
+      const allowed = new Set([...selected.values(), ...(scene.plot_items?.[key] || []).map((item) => item.id)]);
+      if (!scene.looks?.[key] && scene.clothing?.[key]?.text) allowed.add('free_text');
+      return [[key, Object.fromEntries([...decisions].filter(([id]) => allowed.has(id)))]];
+    });
     if (outfits.length) {
       const outfitSelect = element('select');
       outfitSelect.append(new Option('选择套装', ''), ...outfits.map((row) => new Option(row.name, row.id)));
@@ -1087,7 +1197,7 @@ function buildSceneWardrobe(scene, cards, defaults) {
     });
     const controls = element('div', undefined, 'wardrobe-controls');
     controls.append(wardrobeLabel('临时条目所在组', groupSelect), wardrobeLabel('条目描述', input), add);
-    details.append(choices, controls);
+    details.append(choices, controls, view);
     panel.append(details);
 
     function drawChoices() {
@@ -1101,9 +1211,35 @@ function buildSceneWardrobe(scene, cards, defaults) {
           appliedOutfit = null;
           if (select.value) selected.set(group.id, select.value);
           else selected.delete(group.id);
+          drawDecisions();
         });
         return [wardrobeLabel(group.label, select)];
       }));
+      drawDecisions();
+    }
+    function drawDecisions() {
+      const base = [...selected.values()].map((id) => options.get(id)).filter((item) =>
+        item && !temporary.has(item.id));
+      const plot = (scene.plot_items?.[key] || []).filter((item) => item.kind !== 'removed' && item.enabled !== false);
+      const text = !scene.looks?.[key] && scene.clothing?.[key]?.text;
+      const items = [...base, ...plot, ...(text ? [{id: 'free_text', prompt: text}] : [])];
+      view.replaceChildren();
+      if (items.length) view.append(element('strong', '本幕单品状态'));
+      for (const item of items) {
+        const select = element('select');
+        const suggestion = suggested[item.id];
+        const states = { out_of_frame: '不入镜', not_worn: '本幕不穿', uncertain: '待确认，保留搭配' };
+        const automatic = suggestion ? '采用模型判断 · ' + states[suggestion.state] : '沿用本幕搭配';
+        select.append(new Option(automatic, ''), new Option('入镜', 'visible'), new Option('保留但不入镜', 'out_of_frame'));
+        if (item.id !== 'free_text' && item.kind !== 'held') select.append(new Option('本幕不穿', 'not_worn'));
+        select.value = decisions.get(item.id) || '';
+        select.addEventListener('change', () => {
+          if (select.value) decisions.set(item.id, select.value);
+          else decisions.delete(item.id);
+        });
+        view.append(wardrobeLabel(item.prompt, select));
+        if (suggestion?.reason) view.append(element('p', suggestion.reason, 'hint'));
+      }
     }
     drawChoices();
     return () => {
@@ -1113,5 +1249,6 @@ function buildSceneWardrobe(scene, cards, defaults) {
       return [[key, ids.map((id) => temporary.get(id) || { id })]];
     };
   });
-  return { panel, read: () => Object.fromEntries(editors.flatMap((read) => read())) };
+  return { panel, read: () => Object.fromEntries(editors.flatMap((read) => read())),
+    readAdjustments: () => Object.fromEntries([...adjustmentReaders.values()].flatMap((read) => read())) };
 }

@@ -24,15 +24,36 @@
 const $ = (id) => document.getElementById(id);
 const settingsForm = $('settings');
 const promptSettingFields = ['prompt_format', 'positive_prefix', 'positive_suffix', 'negative_prefix', 'negative_suffix'];
+const sceneOutputFields = ['scene_output_base_tokens', 'scene_output_tokens_per_scene'];
+const analysisBatchFields = ['analysis_batch_scene_limit', 'identity_concurrency', 'identities_per_batch',
+  'card_concurrency', 'cards_per_batch'];
+const liveBatchFields = {identity_audit: 'identity_concurrency', character_cards: 'card_concurrency'};
+const concurrencyTitles = {identity_audit: '核对角色称谓', character_cards: '整理角色卡', prompting: '提示词'};
 for (const id of ['initial-prompt-fields', 'project-prompt-fields']) {
-  $(id).append($('prompt-fields').content.cloneNode(true));
+  const fields = $('prompt-fields').content.cloneNode(true);
+  if (id === 'project-prompt-fields') fields.querySelector('[data-analysis-only]').remove();
+  $(id).append(fields);
 }
-for (const form of [settingsForm, $('prompt-settings-form'), $('resume-form')]) {
+const promptRequestFields = $('prompt-request-fields').content;
+$('initial-prompt-request-fields').append(promptRequestFields.cloneNode(true));
+$('resume-prompt-request-fields').append(promptRequestFields.cloneNode(true));
+$('project-prompt-fields').querySelector('[name="prompt_format"]').closest('label')
+  .after(promptRequestFields.cloneNode(true));
+for (const form of [settingsForm, $('prompt-settings-form'), $('resume-form'), $('concurrency-form')]) {
   form.elements.prompt_concurrency_mode.addEventListener('change', () => syncPromptConcurrency(form));
   form.elements.prompt_concurrency.addEventListener('input', (event) => clampPromptConcurrency(event.currentTarget));
 }
+for (const form of [settingsForm, $('prompt-settings-form'), $('resume-form')]) {
+  form.elements.limit_scene_output.addEventListener('change', () => syncSceneOutputFields(form));
+}
 const keys = new Map();
+const keyFields = ['initial-key', 'resume-key', 'card-key', 'review-key'].map($);
 const marked = new Set();
+const reviewPageSize = $('review-page-size');
+const savedReviewPageSize = localStorage.getItem('epub-illustrator-review-page-size');
+if (['10', '20', '50', '100'].includes(savedReviewPageSize)) reviewPageSize.value = savedReviewPageSize;
+const reviewPagers = [$('review-pager-top'), $('review-pager-bottom')];
+for (const pager of reviewPagers) pager.append($('review-pager-template').content.cloneNode(true));
 const runningStatuses = ['running', 'queued', 'pausing', 'canceling'];
 const cancelRequests = new Set();
 let project = null;
@@ -86,6 +107,19 @@ function route(id, suffix = '') {
   return `/api/projects/${id}${suffix ? '/' + suffix : ''}`;
 }
 
+function syncKeyFields(key, source) {
+  for (const field of keyFields) {
+    if (field !== source) field.value = key;
+  }
+}
+
+function rememberKey(id, value, source) {
+  const key = value.trim();
+  keys.set(id, key);
+  if (project?.id === id) syncKeyFields(key, source);
+  return key;
+}
+
 function density() {
   const mode = settingsForm.elements.mode.value;
   $('group-control').hidden = mode !== 'group';
@@ -116,6 +150,25 @@ function readPromptConcurrency(form) {
   const mode = form.elements.prompt_concurrency_mode.value;
   const settings = { prompt_concurrency_mode: mode };
   if (mode === 'manual') settings.prompt_concurrency = Number(form.elements.prompt_concurrency.value);
+  return settings;
+}
+
+function syncSceneOutputFields(form) {
+  const enabled = form.elements.limit_scene_output.checked;
+  for (const name of sceneOutputFields) form.elements[name].disabled = !enabled;
+}
+
+function setSceneOutputFields(form, settings) {
+  form.elements.limit_scene_output.checked = settings.limit_scene_output;
+  for (const name of sceneOutputFields) form.elements[name].value = settings[name];
+  syncSceneOutputFields(form);
+}
+
+function readSceneOutputFields(form) {
+  const settings = {limit_scene_output: form.elements.limit_scene_output.checked};
+  if (settings.limit_scene_output) {
+    for (const name of sceneOutputFields) settings[name] = form.elements[name].valueAsNumber;
+  }
   return settings;
 }
 
@@ -234,10 +287,10 @@ function setup(state) {
   initialScoring.sync();
   showContextWindow(settingsForm, state.settings.context_window, state.settings.context_window_unit);
   syncPromptConcurrency(settingsForm);
-  $('initial-key').value = keys.get(state.id) || '';
+  syncSceneOutputFields(settingsForm);
   const source = { defaults: '已沿用上次分析时的设置。', project: '已沿用原项目设置。' };
   $('defaults-status').textContent = (source[state.settings_source] || '') +
-    '点击「分析小说」并通过校验后，自动记住设置和上传文件。API Key 和诊断开关不沿用。';
+    '点击「分析小说」并通过校验后，自动记住设置和上传文件。API Key 在当前页面按项目复用，诊断开关不沿用。';
   for (const field of ['guide', 'workflow']) showSetupFile(field, state.settings);
   resetPromptSkill(settingsForm, state.settings.prompt_skill);
   const preview = state.chapter_preview;
@@ -267,17 +320,15 @@ function usesWaifu(url) {
 }
 
 function updateHqPanel() {
-  const images = project.scenes.flatMap(scene => scene.candidates.filter(c =>
-    c.status === 'done' && c.file && (c.card_revision ?? 0) === (scene.card_revision ?? 0)));
-  const scored = images.filter(c => Number.isFinite(c.hq)).length;
-  $('hq-count').textContent = '最新批次已评分 ' + scored + ' / ' + images.length + ' 张';
+  const {scored, images, can_apply: canApply} = project.review_stats;
+  $('hq-count').textContent = '最新批次已评分 ' + scored + ' / ' + images + ' 张';
   const enabled = project.settings.hq_enabled;
+  $('rerender-score').disabled = !enabled;
+  $('rerender-score-label').title = enabled ? '适用于单幕和批量重绘；每幕只有一张成图时可手动补评。' : '请先在项目中启用自动美学评分。';
   $('hq-hint').hidden = $('hq-apply').hidden = !enabled;
   $('hq-fill').disabled = !enabled;
-  $('hq-fill').hidden = !enabled || scored === images.length;
-  $('hq-apply').disabled = !project.scenes.some(scene =>
-    scene.hq_recommended && scene.selected && scene.selected !== scene.hq_recommended &&
-    !scene.manual_selection && !scene.skipped);
+  $('hq-fill').hidden = !enabled || scored === images;
+  $('hq-apply').disabled = !canApply;
   const url = project.settings.hq_url;
   const service = usesWaifu(url) ? 'Waifu Scorer V3 · ' + url : url;
   $('hq-status').textContent = enabled ? (project.hq_warning || service) : '自动评分已关闭，保留历史分数。';
@@ -313,13 +364,16 @@ function drawProgress(state) {
   $('edit-prompt-settings').hidden = !state.can_edit_prompts;
   $('merge-review-cards').hidden = !state.can_merge_cards;
   $('merge-ready-cards').hidden = !state.can_merge_cards;
-  const analyzing = state.operation === 'analyze';
-  const titles = { imported: '已导入 · 尚未开始', running: analyzing ? '正在分析小说' : '正在批量出图',
+  const supplementing = state.operation === 'supplement';
+  const analyzing = state.operation === 'analyze' || supplementing;
+  const analysisTitle = supplementing ? '正在补提取缺幕' : '正在分析小说';
+  const titles = { imported: '已导入 · 尚未开始', running: analyzing ? analysisTitle : '正在批量出图',
     queued: '等待执行', paused: '任务等待恢复', error: '任务已暂停', review_cards: '分析完成 · 待检查角色卡',
     pausing: '正在暂停任务', canceling: '正在取消任务', canceled: '任务已取消',
     ready: state.stage === 'canceled' ? '重绘已取消' : '已完成批量出图' };
-  const stages = { connection: analyzing ? '正在准备分析' : '正在检查 ComfyUI 连接', planning: analyzing ? '正在分析小说' : '正在准备绘图提示词',
-    drawing: '正在生成候选图', hq: '正在进行美学评分', export: '正在导出 EPUB' };
+  const stages = { connection: analyzing ? '正在准备分析' : '正在检查 ComfyUI 连接', planning: analyzing ? analysisTitle : '正在准备绘图提示词',
+    identity_audit: '正在核对角色称谓', character_cards: '正在整理角色卡',
+    prompting: '正在撰写绘图提示词', drawing: '正在生成候选图', hq: '正在进行美学评分', export: '正在导出 EPUB' };
   const active = runningStatuses.includes(state.status);
 
   const canceling = state.status === 'canceling' || cancelRequests.has(state.id);
@@ -331,6 +385,14 @@ function drawProgress(state) {
   cancel.hidden = !state.can_cancel && !canceling;
   cancel.disabled = canceling;
   cancel.textContent = canceling ? '正在取消…' : canceled ? '重试取消' : '取消任务';
+  const adjust = $('adjust-concurrency');
+  adjust.hidden = !state.adjustable_concurrency_stage || stopping;
+  adjust.dataset.stage = state.adjustable_concurrency_stage || '';
+  const liveLimit = state.live_batch_limit ?? state.live_prompt_limit;
+  adjust.dataset.limit = liveLimit ?? '';
+  adjust.textContent = liveLimit ? '调整并发（当前上限 ' + liveLimit + '）' : '调整并发';
+  if ($('concurrency-dialog').open &&
+      (adjust.hidden || $('concurrency-form').dataset.stage !== adjust.dataset.stage)) $('concurrency-dialog').close();
   const pause = $('pause-to-edit');
   pause.hidden = !pausing && (canceling || !state.can_pause_to_edit);
   pause.disabled = pausing;
@@ -363,10 +425,7 @@ function drawProgress(state) {
 
 function draw(state, resetForm = false) {
   const switchingProject = project?.id !== state?.id;
-  const redraw = state?.last_redraw;
-  if (switchingProject || (state?.status === 'ready' && redraw?.export !== project?.last_redraw?.export)) {
-    $('scene-filter').value = redraw?.ids.length ? 'redrawn' : 'all';
-  }
+  if (switchingProject) $('rerender-score').checked = true;
   if (switchingProject || !state?.can_edit_cards) editingCards = false;
   if (state && openCardsWhenPaused === state.id && !runningStatuses.includes(state.status)) {
     editingCards = state.can_edit_cards;
@@ -381,7 +440,10 @@ function draw(state, resetForm = false) {
   $('card-review').hidden = !state || (state.status !== 'review_cards' && !editingCards);
   $('review').hidden = !state || state.status !== 'ready' || editingCards;
   $('job').hidden = !state;
-  if (!state) return;
+  if (!state) {
+    syncKeyFields('');
+    return;
+  }
   $('book-meta').textContent = `${(state.source_format || 'epub').toUpperCase()} · ${projectMetaLabel(state)}`;
   $('project-title').textContent = state.project_name || '插图项目';
   const latest = state.exports.at(-1);
@@ -392,25 +454,27 @@ function draw(state, resetForm = false) {
     else download.removeAttribute('href');
   }
   if (state.status === 'imported' && resetForm) setup(state);
+  syncKeyFields(keys.get(state.id) || '');
   drawProgress(state);
   const resume = state.status === 'error' || state.status === 'paused';
   $('resume-form').hidden = !resume && !(editingCards && state.can_edit_paused_cards);
-  $('resume-budget').hidden = !['analyze', 'initial'].includes(state.operation);
+  $('resume-budget').hidden = !['analyze', 'initial', 'supplement'].includes(state.operation);
   if (resume || state.status === 'canceled') {
-    $('resume-key').value = keys.get(state.id) || '';
     $('resume-url').value = state.settings.api_url;
     $('resume-model').value = state.settings.api_model;
     $('resume-comfy').value = state.settings.comfy_url;
     showContextWindow($('resume-form'), state.settings.context_window, state.settings.context_window_unit);
     $('resume-tokens-per-han-char').value = state.settings.tokens_per_han_char;
     $('resume-context-split-percent').value = state.settings.context_split_percent;
-    setPromptConcurrency($('resume-form'), state.settings);
+    const form = $('resume-form');
+    for (const name of analysisBatchFields) {
+      form.elements[name].value = state.settings[name];
+    }
+    setPromptConcurrency(form, state.settings);
+    setSceneOutputFields(form, state.settings);
   }
   if (state.status === 'review_cards' || editingCards) drawCardReview(state);
-  if (state.status === 'ready') {
-    $('review-key').value = keys.get(state.id) || '';
-    drawReview();
-  }
+  if (state.status === 'ready') drawReview();
 }
 
 function projectMetaLabel(state) {
@@ -511,17 +575,26 @@ function showDeleteConfirmation(show) {
 }
 
 function savedCard(card) {
-  return card.override ?? { traits: card.traits, tag: '' };
+  return card.editable_appearance;
+}
+
+function colorNotApplicable(value) {
+  return ['不适用', 'not applicable', 'n/a'].includes(value.trim().toLowerCase());
 }
 
 function readCardEditor(editor) {
   const traits = Array.from(editor.querySelectorAll('[data-character-trait]'), (field) => field.value.trim()).filter(Boolean);
   const tag = editor.querySelector('[data-character-tag]')?.value.trim() ?? '';
-  return { traits, tag };
+  const colors = Object.fromEntries([...editor.querySelectorAll('[data-character-color]')]
+    .map((field) => [field.dataset.characterColor, field.disabled ? field.dataset.inapplicableValue : field.value.trim()]));
+  const profile = Object.fromEntries([...editor.querySelectorAll('[data-character-profile]')]
+    .map((field) => [field.dataset.characterProfile, field.value.trim()]));
+  return { traits, tag, colors, ...profile };
 }
 
 function openCharacterPreview(projectId, key, card, editor, cardKey, paused) {
   const closet = editor.readWardrobe();
+  const readAppearance = editor.readAppearance || (() => readCardEditor(editor));
   const dialog = element('dialog', undefined, 'panel character-preview');
   dialog.setAttribute('aria-label', '角色预览');
   const header = element('div', undefined, 'preview-header');
@@ -529,7 +602,11 @@ function openCharacterPreview(projectId, key, card, editor, cardKey, paused) {
   const form = element('form');
   const fields = element('fieldset');
   const views = element('div', undefined, 'card-actions');
-  const angles = [['front', '正面'], ['left', '左侧（朝左）'], ['right', '右侧（朝右）'], ['back', '背面']];
+  const appearanceAtOpen = readAppearance();
+  const subjectKind = editor.readSubjectKind?.() || editor.querySelector('[data-subject-kind]').value;
+  const useBodyFraming = subjectKind !== 'group' && appearanceAtOpen.form_kind === 'nonhumanoid';
+  const angles = [['front', '正面'], ['left', '左侧（朝左）'],
+    ['right', '右侧（朝右）'], ['back', '背面']];
   const checks = angles.map(([value, label]) => {
     const box = element('input');
     box.type = 'checkbox';
@@ -543,12 +620,23 @@ function openCharacterPreview(projectId, key, card, editor, cardKey, paused) {
   const count = element('input');
   Object.assign(count, {type: 'number', min: '1', max: '20', value: '1', required: true});
   const outfit = element('select');
-  outfit.append(new Option('AI自行设计服装', 'auto'), new Option('散装 · 手动搭配', ''),
+  const separates = new Option('散装 · 手动搭配', '');
+  separates.disabled = !closet.items.length;
+  const allOutfits = new Option('全部套装（' + closet.outfits.length + ' 套）', 'all');
+  allOutfits.disabled = !closet.outfits.length;
+  outfit.append(new Option('AI自行设计服装', 'auto'), new Option('无服装', 'none'), separates, allOutfits,
     ...closet.outfits.map(row => new Option('套装 · ' + row.name, row.id)));
   if (closet.outfits.length) outfit.value = closet.outfits[0].id;
-  outfit.options[1].disabled = !closet.items.length;
+  if (appearanceAtOpen.clothing_policy && appearanceAtOpen.clothing_policy !== 'auto') outfit.value = 'none';
   const controls = element('div', undefined, 'wardrobe-controls');
-  controls.append(wardrobeLabel('服装', outfit), wardrobeLabel('生成组数（1～20）', count));
+  const countLabel = element('span');
+  const framing = element('select');
+  framing.append(new Option('人形角色', 'standard'), new Option('非人形角色', 'body'));
+  framing.value = useBodyFraming ? 'body' : 'standard';
+  controls.append(wardrobeLabel('服装', outfit));
+  if (subjectKind !== 'group') controls.append(wardrobeLabel('构图', framing));
+  controls.append(wardrobeLabel('', count));
+  count.before(countLabel);
   const pieces = element('div', undefined, 'preview-pieces');
   const choices = [];
   for (const group of [...project.wardrobe_groups, ...closet.groups]) {
@@ -561,7 +649,7 @@ function openCharacterPreview(projectId, key, card, editor, cardKey, paused) {
   }
   const details = element('p', '', 'hint');
   const apiKey = element('input');
-  Object.assign(apiKey, {type: 'password', autocomplete: 'off', placeholder: '按需填写', value: cardKey().value});
+  Object.assign(apiKey, {type: 'password', autocomplete: 'off', spellcheck: false, placeholder: '按需填写', value: cardKey().value});
   const keyLabel = wardrobeLabel('文本 API Key', apiKey);
   controls.append(keyLabel);
   const designs = [];
@@ -569,14 +657,23 @@ function openCharacterPreview(projectId, key, card, editor, cardKey, paused) {
     keyLabel.hidden = outfit.value !== 'auto';
     const suit = closet.outfits.find(row => row.id === outfit.value);
     pieces.hidden = !!outfit.value;
+    countLabel.textContent = outfit.value === 'all' ? '每套组数（1～20）' : '生成组数（1～20）';
+    if (outfit.value === 'all') {
+      details.textContent = '按衣柜顺序逐套生成，每组包含所有勾选的角度。';
+      return;
+    }
     if (outfit.value === 'auto') {
       details.textContent = '每组先由文本模型设计一套新服装，同组各角度使用相同服装描述。不读取或修改衣柜。';
+      return;
+    }
+    if (outfit.value === 'none') {
+      details.textContent = '在预览提示词中加入「无服装」。';
       return;
     }
     details.textContent = suit ? closet.items.filter(item => suit.item_ids.includes(item.id))
       .map(item => item.prompt).join(' · ') : '未选单品时由绘图模型根据角色卡决定着装。';
   }
-  outfit.onchange = showLook;
+  outfit.onchange = () => { showLook(); updateTotal(); };
   showLook();
   fields.append(views, controls, pieces, details);
   const actions = element('div', undefined, 'card-actions');
@@ -591,9 +688,18 @@ function openCharacterPreview(projectId, key, card, editor, cardKey, paused) {
   const status = element('p', '', 'hint');
   status.setAttribute('role', 'status');
   actions.append(start, stop, status);
+  function previewLooks() {
+    const mode = outfit.value;
+    if (mode === 'all') {
+      return closet.outfits.map(row => ({look: {outfit_id: row.id}, label: '套装 · ' + row.name}));
+    }
+    const look = mode === 'auto' || mode === 'none' ? mode : mode ? {outfit_id: mode}
+      : choices.filter(choice => choice.value).map(choice => ({id: choice.value}));
+    return [{look, label: outfit.selectedOptions[0].textContent}];
+  }
   function updateTotal() {
-    const total = selected().length * count.valueAsNumber;
-    start.disabled = !selected().length || !count.validity.valid;
+    const total = previewLooks().length * selected().length * count.valueAsNumber;
+    start.disabled = !total || !count.validity.valid;
     start.textContent = start.disabled ? '请选择角度和组数' : '生成预览（' + total + ' 张）';
   }
   fields.oninput = updateTotal;
@@ -615,25 +721,27 @@ function openCharacterPreview(projectId, key, card, editor, cardKey, paused) {
   form.onsubmit = async event => {
     event.preventDefault();
     if (fields.disabled || start.disabled) return;
-    const look = outfit.value === 'auto' ? 'auto' : outfit.value ? {outfit_id: outfit.value}
-      : choices.filter(choice => choice.value).map(choice => ({id: choice.value}));
-    const body = {character: key, appearance: readCardEditor(editor), wardrobe: look === 'auto' ? undefined : closet, look};
-    const outfitLabel = outfit.selectedOptions[0].textContent;
+    const appearance = readAppearance();
     const requested = selected();
     const groups = count.valueAsNumber;
-    const total = groups * requested.length;
+    const plan = previewLooks().flatMap(entry => Array(groups).fill(entry));
+    const total = plan.length * requested.length;
+    const textKey = outfit.value === 'auto' ? rememberKey(projectId, apiKey.value) : '';
     stopped = false;
     fields.disabled = start.disabled = true;
     stop.hidden = stop.disabled = false;
     status.classList.remove('danger-text');
     let done = 0;
     try {
-      for (let group = 1; group <= groups && !stopped; group++) {
+      for (const {look, label: outfitLabel} of plan) {
+        if (stopped || !dialog.open) break;
+        const body = {character: key, appearance, subject_kind: subjectKind, wardrobe: typeof look === 'string' ? undefined : closet,
+          look, body_preview: framing.value === 'body'};
         if (look === 'auto') {
           status.textContent = '正在为第 ' + (groupCount + 1) + ' 组设计服装…';
           const design = await http(route(projectId, 'preview-outfit'), {
-            character: key, appearance: body.appearance, previous: designs.slice(-20),
-            key: apiKey.value.trim(), settings: paused ? resumeSettings() : {},
+            character: key, appearance: body.appearance, subject_kind: body.subject_kind, previous: designs.slice(-20),
+            key: textKey, settings: paused ? resumeSettings() : {},
           });
           if (stopped || !dialog.open) break;
           body.outfit = design.outfit;
@@ -643,7 +751,7 @@ function openCharacterPreview(projectId, key, card, editor, cardKey, paused) {
         const row = element('div', undefined, 'preview-row');
         for (const [view, label] of requested) {
           if (stopped) break;
-          status.textContent = '正在生成 ' + (done + 1) + ' / ' + total + ' · ' + label;
+          status.textContent = '正在生成 ' + (done + 1) + ' / ' + total + ' · ' + outfitLabel + ' · ' + label;
           const response = await fetch(route(projectId, 'preview-character'), {
             method: 'POST', headers: {'Content-Type': 'application/json'},
             body: JSON.stringify({...body, view, seed}),
@@ -688,27 +796,363 @@ function openCharacterPreview(projectId, key, card, editor, cardKey, paused) {
   dialog.showModal();
 }
 
-function drawCardEditor(key, card, allowRedraw) {
-  const editor = element('article', undefined, 'card-editor panel');
-  editor.dataset.cardId = key;
-  editor.append(element('h3', characterLabel(card)));
-  if (card.aliases?.length) editor.append(element('p', '其他称谓 ' + card.aliases.join('、'), 'hint'));
-  if (card.inferred) editor.append(element('p', '外貌含模型补全。', 'hint'));
+function appearanceVersionChoices(card) {
+  return [['', card.default_appearance_name || '默认形态'],
+    ...Object.entries(card.appearance_versions || {}).map(([id, version]) => [id, version.name])];
+}
+
+function appearanceVersionLabel(card, id, name, includeGroup = true) {
+  const group = includeGroup ? formGroupFor(card, id) : null;
+  return (group ? group.name + ' / ' : '') + name + (id ? '' : '（默认）');
+}
+
+function appearanceVersionSelect(card, current, skip) {
+  const select = element('select');
+  for (const [id, label] of appearanceVersionChoices(card)) {
+    if (id === skip) continue;
+    select.append(new Option(appearanceVersionLabel(card, id, label), id));
+  }
+  if ([...select.options].some(option => option.value === current)) select.value = current;
+  select.options[select.selectedIndex].defaultSelected = true;
+  return select;
+}
+
+function sceneAppearanceSelect(card, scene, slot) {
+  return appearanceVersionSelect(card, scene.resolved_cast_versions?.[slot] || '');
+}
+
+function openAppearanceVersion(projectId, character, card, version, remove) {
+  const dialog = element('dialog', undefined, 'appearance-version-dialog');
+  const form = element('form', undefined, 'form-section');
+  const savedVersion = card.appearance_versions[version];
+  const part = card.form_groups ? null : savedVersion;
+  const name = savedVersion?.name || card.default_appearance_name;
+  const controls = element('div', undefined, 'card-actions');
+  const submit = element('button', remove ? '确认删除' : '保存版本');
+  const hint = element('p', '', 'hint');
+  hint.setAttribute('role', 'status');
+  submit.className = remove ? 'danger' : 'primary';
+  controls.append(wardrobeButton('取消', () => dialog.close()), submit);
+  form.append(element('h3', (remove ? '删除外貌版本「' : '编辑外貌版本「') + name + '」'));
+  const payload = {character, version};
+  let readChanges;
+  let loadAffected;
+  if (remove) {
+    const usage = element('div', undefined, 'form-removal-usage');
+    usage.textContent = '正在读取使用此形态的幕…';
+    form.append(usage);
+    submit.disabled = true;
+    loadAffected = async () => {
+      try {
+        const {scenes} = await http(route(projectId, 'appearance-version'), {...payload, preview_delete: true});
+        if (!dialog.open) return;
+        const sorted = [...scenes].sort((a, b) => a.chapter - b.chapter);
+        const list = element('ol');
+        for (const scene of sorted) {
+          list.append(element('li', `第 ${scene.chapter} 章 · ${scene.title}` + (scene.active ? '' : '（备用幕）') +
+            (scene.slots > 1 ? ` · ${scene.slots} 个出镜位` : '')));
+        }
+        usage.replaceChildren(element('p', `关联 ${scenes.length} 幕。已有候选图和提示词会保留。`));
+        if (scenes.length) usage.append(list);
+        const needsReplacement = scenes.length > 0 || !version;
+        const select = element('select');
+        select.required = needsReplacement;
+        select.append(new Option('请选择替代形态', ''), ...appearanceVersionChoices(card)
+          .filter(([id]) => id !== version)
+          .map(([id, label]) => new Option(appearanceVersionLabel(card, id, label), 'v:' + id)));
+        if (needsReplacement) usage.append(wardrobeLabel(version ? '这些幕改用的形态' : '新的默认形态', select));
+        readChanges = () => ({delete: true, scene_ids: scenes.map(scene => scene.id),
+          replacement: needsReplacement ? select.value.slice(2) : null});
+        submit.disabled = false;
+      } catch (error) {
+        usage.textContent = error.message;
+        usage.classList.add('error');
+      }
+    };
+  } else {
+    const title = element('input');
+    Object.assign(title, {value: name, maxLength: 60, required: true});
+    form.append(wardrobeLabel('版本名称', title));
+    const fields = {};
+    const colorFields = new Map();
+    let traits;
+    if (part) {
+      const profile = {...part.profile, ...part.override};
+      const colors = element('div', undefined, 'field-row');
+      for (const [key, label] of [['hair_color', '发色'], ['eye_color', '瞳色'], ['skin_color', '肤色']]) {
+        const field = element('input');
+        const inapplicable = element('input');
+        inapplicable.type = 'checkbox';
+        inapplicable.checked = colorNotApplicable(profile.colors[key]);
+        inapplicable.setAttribute('aria-label', label + '不适用');
+        Object.assign(field, {value: inapplicable.checked ? '' : profile.colors[key], maxLength: 120});
+        const sync = () => {
+          field.disabled = inapplicable.checked;
+          field.required = !inapplicable.checked;
+        };
+        sync();
+        inapplicable.addEventListener('change', sync);
+        const column = element('div', undefined, 'card-color-field');
+        const heading = element('div', undefined, 'card-color-heading');
+        const title = element('label', label);
+        field.id = 'version-color-' + key;
+        title.htmlFor = field.id;
+        const option = element('label', undefined, 'card-color-option');
+        option.append(inapplicable, '不适用');
+        heading.append(title, option);
+        column.append(heading, field);
+        colors.append(column);
+        colorFields.set(key, {field, inapplicable});
+      }
+      form.append(colors);
+      fields.body_form = element('input');
+      Object.assign(fields.body_form, {value: profile.body_form, maxLength: 240});
+      fields.clothing_policy = element('select');
+      fields.clothing_policy.append(new Option('自动选衣或补衣', 'auto'), new Option('仅用原文或指定穿戴', 'grounded'),
+        new Option('固定无服装', 'none'));
+      fields.clothing_policy.value = profile.clothing_policy;
+      traits = element('textarea');
+      Object.assign(traits, {rows: 3, value: profile.traits.join('\n')});
+      form.append(wardrobeLabel('整体体态（可选）', fields.body_form),
+        wardrobeLabel('服装策略', fields.clothing_policy), wardrobeLabel('其他外貌（每行一条）', traits));
+      if (part.evidence?.length) {
+        const evidence = element('details');
+        const list = element('ul');
+        list.append(...part.evidence.map(row => element('li', row.anchor + ' · ' + row.quote)));
+        evidence.append(element('summary', '原文依据'), list);
+        form.append(evidence);
+      }
+    }
+    readChanges = () => {
+      const changes = {name: title.value.trim()};
+      if (part) {
+        changes.appearance = {
+          colors: Object.fromEntries([...colorFields].map(([key, {field, inapplicable}]) =>
+            [key, inapplicable.checked ? 'not applicable' : field.value.trim()])),
+          traits: traits.value.split(/\r?\n/).map(line => line.trim()).filter(Boolean),
+          body_form: fields.body_form.value.trim(), clothing_policy: fields.clothing_policy.value,
+        };
+      }
+      return changes;
+    };
+  }
+  form.append(controls, hint);
+  form.addEventListener('submit', (event) => {
+    event.preventDefault();
+    if (submit.disabled) return;
+    action(async () => {
+      try {
+        await http(route(projectId, 'appearance-version'), {...payload, ...readChanges(), cards: cardChanges()});
+        dialog.close();
+        await openProject(projectId);
+      } catch (error) {
+        hint.textContent = error.message;
+        hint.classList.add('error');
+      }
+    });
+  });
+  dialog.append(form);
+  document.body.append(dialog);
+  dialog.addEventListener('close', () => dialog.remove(), {once: true});
+  dialog.showModal();
+  loadAffected?.();
+}
+
+function drawAppearanceVersions(projectId, key, card, updateCounts) {
+  const panel = element('div', undefined, 'form-section');
+  if (!card.form_groups) panel.append(element('h4', '外貌版本'));
+  const hasAlternatives = Object.keys(card.appearance_versions || {}).length > 0;
+  const counts = card.appearance_version_counts ||= {};
+  const countLabels = new Map();
+  function showCount(version) {
+    const label = countLabels.get(version);
+    if (!label) return;
+    label.node.textContent = label.name + (version ? '' : '（默认）') + ' · ' + (counts[version] || 0) + ' 幕';
+  }
+  for (const [version, name] of !card.form_groups && card.default_appearance_name ? appearanceVersionChoices(card) : []) {
+    const row = element('div', undefined, 'card-actions');
+    const node = element('span');
+    countLabels.set(version, {node, name});
+    showCount(version);
+    row.append(node,
+      wardrobeButton('编辑', () => openAppearanceVersion(projectId, key, card, version, false)));
+    if (hasAlternatives) row.append(wardrobeButton('删除', () => openAppearanceVersion(projectId, key, card, version, true)));
+    panel.append(row);
+  }
+  if (project.status === 'review_cards') {
+    const scenes = project.scenes.filter(scene => scene.cast.includes(key));
+    const slotsForCard = scene => (scene.cast_slots || scene.cast.map(id => [id, id])).filter(([, id]) => id === key);
+    if (scenes.length && hasAlternatives) {
+      const picker = element('details');
+      picker.append(element('summary', '调整出镜形态'));
+      const sceneSelect = element('select');
+      sceneSelect.replaceChildren(...scenes.map(scene => new Option(scene.chapter_title + ' · ' + scene.title, scene.id)));
+      const fields = element('div', undefined, 'field-row');
+      const hint = element('p', '', 'hint');
+      function show() {
+        const current = scenes.find(scene => scene.id === sceneSelect.value);
+        const selections = slotsForCard(current).map(([slot]) => [slot, sceneAppearanceSelect(card, current, slot)]);
+        const versions = () => new Set(slotsForCard(current).map(([slot]) => current.resolved_cast_versions?.[slot] || ''));
+        fields.replaceChildren(...selections.map(([slot, field], index) => {
+          const label = wardrobeLabel(selections.length > 1 ? '出镜 ' + (index + 1) : '本幕形态', field);
+          if (current.cast_form_fallback?.[slot]) label.append(element('small', '按默认形态绘制', 'hint'));
+          return label;
+        }), wardrobeButton('保存本幕形态', () => action(async () => {
+          const cast_versions = Object.fromEntries(selections.map(([slot, field]) => [slot, field.value]));
+          const previous = versions();
+          try {
+            const response = await http(route(projectId, 'scene'), {id: current.id, cast_versions, review_update: true});
+            current.resolved_cast_versions = response.scene.resolved_cast_versions;
+            current.cast_slots = response.scene.cast_slots;
+            current.cast_form_fallback = response.scene.cast_form_fallback;
+            current.cast_form_evidence = response.scene.cast_form_evidence;
+            const updated = versions();
+            for (const version of previous) counts[version] = (counts[version] || 0) - 1;
+            for (const version of updated) counts[version] = (counts[version] || 0) + 1;
+            for (const version of new Set([...previous, ...updated])) showCount(version);
+            updateCounts?.();
+            show();
+            hint.textContent = '已保存。';
+          } catch (error) {
+            hint.textContent = error.message;
+          }
+        })));
+      }
+      sceneSelect.addEventListener('change', show);
+      picker.append(wardrobeLabel('场景', sceneSelect), fields, hint);
+      show();
+      panel.append(picker);
+    }
+  }
+  return panel;
+}
+
+function subjectKindSelect(kind) {
+  const select = element('select');
+  select.dataset.subjectKind = '';
+  select.append(new Option('个体', 'individual'), new Option('群体', 'group'));
+  select.value = kind || 'individual';
+  return select;
+}
+
+function drawCardIdentity(card) {
   const tag = document.createElement('input');
   tag.type = 'text';
   tag.dataset.characterTag = '';
   tag.placeholder = '例如 #neta';
   tag.spellcheck = false;
+  tag.value = savedCard(card).tag;
   const tagLabel = element('label', '人物标签（可选）');
   tagLabel.append(tag);
-  editor.append(tagLabel);
+  if (card.form_groups) return tagLabel;
+  const identityFields = element('div', undefined, 'field-row card-shape-fields');
+  identityFields.append(tagLabel, wardrobeLabel('出镜主体', subjectKindSelect(card.subject_kind)));
+  return identityFields;
+}
+
+function appendCardRedraw(editor) {
+  const label = element('label');
+  const redraw = document.createElement('input');
+  redraw.type = 'checkbox';
+  redraw.dataset.redrawCard = '';
+  label.append(redraw, ' 即使角色卡未修改，也重绘此人物的出场场景');
+  editor.append(label);
+}
+
+function appendTraitRow(list, value, afterRemove) {
+  const row = element('div', undefined, 'trait-row');
+  const field = element('textarea');
+  Object.assign(field, {rows: 1, value, spellcheck: false});
+  field.dataset.characterTrait = '';
+  field.setAttribute('aria-label', '外貌特征');
+  const remove = wardrobeButton('删除', () => { row.remove(); afterRemove(); });
+  remove.setAttribute('aria-label', '删除此条外貌特征');
+  row.append(field, remove);
+  list.append(row);
+  return field;
+}
+
+function clothingPolicySelect(value) {
+  const select = element('select');
+  select.append(new Option('自动选衣或补衣（适合人形生物）', 'auto'),
+    new Option('仅用原文或指定穿戴（适配非人形生物）', 'grounded'),
+    new Option('固定无服装（适配非人形生物）', 'none'));
+  select.value = value || 'auto';
+  return select;
+}
+
+function attachCardWardrobe(key, card, readAppearance, cardKey, paused) {
+  const projectId = project.id;
+  return buildWardrobeEditor(card, project.wardrobe_groups, {
+    apiKey: () => cardKey().value,
+    readAppearance,
+    preview: (value, wardrobe, resolutions) => http(route(projectId, 'preview-wardrobe'), {
+      character: key, text: value, wardrobe, resolutions,
+    }),
+    generate: (preferences, keyValue, wardrobe) => http(route(projectId, 'generate-wardrobe'), {
+      character: key, appearance: readAppearance(), wardrobe, preferences, key: rememberKey(projectId, keyValue),
+      settings: paused ? resumeSettings() : {},
+    }),
+  });
+}
+
+function drawCardEditor(key, card, allowRedraw) {
+  if (card.form_groups) return drawGroupedCardEditor(key, card, allowRedraw);
+  const editor = element('article', undefined, 'card-editor panel');
+  editor.dataset.cardId = key;
+  editor.append(element('h3', characterLabel(card)));
+  if (Object.keys(card.appearance_versions || {}).length) editor.append(drawAppearanceVersions(project.id, key, card));
+  if (card.aliases?.length) editor.append(element('p', '其他称谓 ' + card.aliases.join('、'), 'hint'));
+  if (card.inferred) editor.append(element('p', '外貌含模型补全。', 'hint'));
+  editor.append(drawCardIdentity(card));
+  const tag = editor.querySelector('[data-character-tag]');
+  const colors = new Map();
+  const colorFields = element('div', undefined, 'field-row');
+  for (const [colorKey, name] of [['hair_color', '发色'],
+    ['eye_color', '瞳色'], ['skin_color', '肤色']]) {
+    const field = element('input');
+    field.id = `card-color-${encodeURIComponent(key)}-${colorKey}`;
+    field.dataset.characterColor = colorKey;
+    field.maxLength = 120;
+    const label = element('label', name);
+    label.htmlFor = field.id;
+    const inapplicable = element('input');
+    inapplicable.type = 'checkbox';
+    inapplicable.setAttribute('aria-label', name + '不适用');
+    const option = element('label', undefined, 'card-color-option');
+    option.append(inapplicable, '不适用');
+    const sync = () => {
+      field.disabled = inapplicable.checked;
+      field.required = !inapplicable.checked;
+    };
+    inapplicable.addEventListener('input', sync);
+    const heading = element('div', undefined, 'card-color-heading');
+    heading.append(label, option);
+    const column = element('div', undefined, 'card-color-field');
+    column.append(heading, field);
+    colorFields.append(column);
+    colors.set(colorKey, { name, field, inapplicable, sync });
+  }
+  editor.append(colorFields);
+  const bodyForm = element('input');
+  bodyForm.maxLength = 240;
+  bodyForm.dataset.characterProfile = 'body_form';
+  const formKind = element('select');
+  formKind.dataset.characterProfile = 'form_kind';
+  formKind.append(new Option('未判定', 'unknown'), new Option('人形生物', 'humanoid'), new Option('非人形生物', 'nonhumanoid'));
+  const clothingPolicy = clothingPolicySelect();
+  clothingPolicy.dataset.characterProfile = 'clothing_policy';
+  const policyHint = element('p', '', 'hint');
+  const shapeFields = element('div', undefined, 'field-row card-shape-fields');
+  shapeFields.append(wardrobeLabel('整体体态（可选）', bodyForm), wardrobeLabel('形态', formKind));
+  editor.append(shapeFields);
 
   const traits = element('div', undefined, 'trait-list');
   traits.setAttribute('role', 'group');
-  traits.setAttribute('aria-label', '固定外貌特征');
+  traits.setAttribute('aria-label', '其他外貌');
   const actions = element('div', undefined, 'card-actions');
   const add = element('button', '添加特征');
-  const clear = element('button', '清空外貌');
+  const clear = element('button', '清空其他特征');
   const reset = element('button', '恢复生成版');
   for (const button of [add, clear, reset]) button.type = 'button';
   actions.append(add, clear, reset);
@@ -716,31 +1160,30 @@ function drawCardEditor(key, card, allowRedraw) {
   const preview = element('pre');
   function updatePreview() {
     const values = readCardEditor(editor);
-    preview.textContent = [values.tag, ...values.traits].filter(Boolean).join(', ') || '请添加外貌特征或人物标签。';
+    const visibleColors = Object.values(values.colors).filter((value) => !colorNotApplicable(value));
+    preview.textContent = [values.tag, values.body_form, ...visibleColors, ...values.traits].filter(Boolean).join(', ');
+    policyHint.textContent = {
+      auto: '启用衣柜时按衣柜设置选衣。未启用时优先用原文穿着，缺少依据时自动补衣。',
+      grounded: '使用原文支持的本幕穿戴，或你为这幕指定的搭配。两者都没有时写入「无服装」。',
+      none: '每幕写入「无服装」。手持道具照常处理。',
+    }[clothingPolicy.value];
     clear.disabled = !traits.childElementCount;
   }
   function addTrait(value) {
-    const row = element('div', undefined, 'trait-row');
-    const field = document.createElement('textarea');
-    field.rows = 1;
-    field.dataset.characterTrait = '';
-    field.value = value;
-    field.setAttribute('aria-label', '外貌特征');
-    field.spellcheck = false;
-    const remove = element('button', '删除');
-    remove.type = 'button';
-    remove.setAttribute('aria-label', '删除此条外貌特征');
-    remove.addEventListener('click', () => {
-      row.remove();
-      updatePreview();
-      add.focus();
-    });
-    row.append(field, remove);
-    traits.append(row);
-    return field;
+    return appendTraitRow(traits, value, () => { updatePreview(); add.focus(); });
   }
   function loadValues(values) {
-    tag.value = values.tag;
+    if (tag) tag.value = values.tag;
+    bodyForm.value = values.body_form || '';
+    formKind.value = values.form_kind || 'unknown';
+    clothingPolicy.value = values.clothing_policy || 'auto';
+    for (const [key, {field, inapplicable, sync}] of colors) {
+      const value = values.colors[key] || '';
+      inapplicable.checked = colorNotApplicable(value);
+      field.dataset.inapplicableValue = inapplicable.checked ? value : '不适用';
+      field.value = inapplicable.checked ? '' : value;
+      sync();
+    }
     traits.replaceChildren();
     values.traits.forEach(addTrait);
     updatePreview();
@@ -753,11 +1196,15 @@ function drawCardEditor(key, card, allowRedraw) {
     traits.replaceChildren();
     updatePreview();
   });
-  reset.addEventListener('click', () => loadValues({ traits: card.traits, tag: '' }));
+  reset.addEventListener('click', () => loadValues(card.original_appearance));
   editor.addEventListener('input', updatePreview);
 
   const evidence = element('details');
-  evidence.append(element('summary', '查看生成版和外貌依据'), element('p', card.traits.join(', '), 'hint'));
+  const inferred = (card.inferred_colors || []).map((key) => colors.get(key)?.name);
+  evidence.append(element('summary', '查看生成版和外貌依据'), element('p',
+    [card.original_appearance.body_form, ...Object.values(card.original_appearance.colors), ...card.original_appearance.traits]
+      .filter(Boolean).join(', '), 'hint'));
+  if (inferred.length) evidence.append(element('p', '生成版由 AI 补全 ' + inferred.join('、'), 'hint'));
   if (card.evidence?.length) {
     const list = element('ul', undefined, 'hint');
     for (const row of card.evidence) list.append(element('li', row.description));
@@ -767,49 +1214,514 @@ function drawCardEditor(key, card, allowRedraw) {
   }
   const output = element('div');
   output.append(element('p', '人物提示词预览', 'hint'), preview);
-  editor.append(element('strong', '固定外貌'), traits, actions, output, evidence);
-  if (allowRedraw) {
-    const label = element('label');
-    const redraw = document.createElement('input');
-    redraw.type = 'checkbox';
-    redraw.dataset.redrawCard = '';
-    label.append(redraw, ' 即使角色卡未修改，也重绘此人物的出场场景');
-    editor.append(label);
-  }
+  editor.append(element('strong', '其他外貌'), traits, actions, output, evidence);
+  if (allowRedraw) appendCardRedraw(editor);
   const projectId = project.id;
   const paused = editingCards && project.can_edit_paused_cards;
   const cardKey = () => $(paused ? 'resume-key' : 'card-key');
   const readAppearance = () => readCardEditor(editor);
-  const clothing = buildWardrobeEditor(card, project.wardrobe_groups, {
-      apiKey: () => cardKey().value,
-      readAppearance,
-      preview: (value, wardrobe, resolutions) => http(route(projectId, 'preview-wardrobe'), {
-        character: key, text: value, wardrobe, resolutions,
-      }),
-      generate: (preferences, keyValue, wardrobe) => {
-        cardKey().value = keyValue;
-        keys.set(projectId, keyValue);
-        return http(route(projectId, 'generate-wardrobe'), {
-          character: key, appearance: readAppearance(), wardrobe, preferences, key: keyValue,
-          settings: paused ? resumeSettings() : {},
-        });
-      },
-    });
-  editor.append(clothing.panel);
+  const clothing = attachCardWardrobe(key, card, readAppearance, cardKey, paused);
+  editor.append(wardrobeLabel('服装策略', clothingPolicy), policyHint, clothing.panel);
   editor.readWardrobe = clothing.read;
   actions.append(wardrobeButton('预览角色', () => openCharacterPreview(projectId, key, card, editor, cardKey, paused)));
   loadValues(savedCard(card));
   return editor;
 }
 
+const formColorLabels = {hair_color: '发色', eye_color: '瞳色', skin_color: '肤色'};
+
+function formGroupFor(card, version) {
+  return Object.values(card.form_groups || {}).find(group => Object.hasOwn(group.forms, version));
+}
+
+function inheritedAppearance(shared, change) {
+  const appearance = {body_form: change.body_form ?? shared.body_form, form_kind: shared.form_kind,
+    clothing_policy: change.clothing_policy || 'auto'};
+  appearance.colors = {...shared.colors, ...change.colors};
+  appearance.traits = shared.traits.filter(trait => !change.hidden_traits?.includes(trait.id)).map(trait => trait.text)
+    .concat(change.traits || []);
+  return appearance;
+}
+
+function drawFormAppearance(shared, change, onChange, singleForm) {
+  const panel = element('section', undefined, 'card-shared-fields');
+  const colors = element('div', undefined, 'field-row');
+  const choices = new Map();
+  let bodyField;
+
+  for (const [key, label] of Object.entries({...formColorLabels, body_form: '整体体态'})) {
+    const body = key === 'body_form';
+    const value = body ? change.body_form : change.colors?.[key];
+    const absent = !body && value !== undefined && colorNotApplicable(value);
+    const mode = element('select');
+    mode.append(new Option('适用共享', 'inherit'));
+    if (!body) mode.append(new Option('不适用', 'absent'));
+    mode.append(new Option('自定义', 'override'));
+    mode.value = value === undefined ? 'inherit' : absent ? 'absent' : 'override';
+    mode.setAttribute('aria-label', label + '设置方式');
+    const input = element('input');
+    input.maxLength = body ? 240 : 120;
+    input.setAttribute('aria-label', label);
+    const title = element('div', undefined, 'form-override-heading');
+    title.append(element('strong', label), mode);
+    const column = element('div', undefined, 'form-override-field');
+    column.append(title, input);
+    const choice = {key, mode, input, body, previousMode: mode.value, custom: mode.value === 'override' ? value : undefined,
+      absentValue: absent ? value : '不适用'};
+    mode.addEventListener('change', () => {
+      if (choice.previousMode === 'inherit' && mode.value === 'override') choice.custom = input.value;
+      choice.previousMode = mode.value;
+      fill(choice);
+      onChange();
+    });
+    input.addEventListener('input', () => {
+      if (mode.value === 'inherit') {
+        if (body) shared.body_form = input.value.trim();
+        else shared.colors[key] = input.value.trim();
+      } else {
+        choice.custom = input.value;
+      }
+      onChange();
+    });
+    choices.set(key, choice);
+    fill(choice);
+    if (body) bodyField = column;
+    else colors.append(column);
+  }
+
+  function fill(choice) {
+    const {key, mode, input, body} = choice;
+    const current = body ? shared.body_form : shared.colors[key];
+    const notApplicable = !body && colorNotApplicable(current || '');
+    const usingShared = mode.value === 'inherit';
+    input.disabled = mode.value === 'absent';
+    input.required = !body && mode.value === 'override';
+    if (mode.value === 'override' && choice.custom === undefined) {
+      choice.custom = notApplicable ? '' : current || '';
+    }
+    input.value = usingShared ? (notApplicable ? '' : current || '') : mode.value === 'override' ? choice.custom : '';
+    input.placeholder = input.disabled || (usingShared && notApplicable) ? '不适用' : '';
+  }
+
+  const sharedTraits = element('div', undefined, 'trait-list');
+  const originalHidden = new Set(change.hidden_traits || []);
+  const sharedRows = new Map();
+  const addSharedButton = wardrobeButton('添加共享特征', () => addShared('').focus());
+  function addShared(text, id = wardrobeId()) {
+    const field = appendTraitRow(sharedTraits, text, () => {
+      sharedRows.delete(id);
+      onChange();
+      addSharedButton.focus();
+    });
+    const check = element('input');
+    check.type = 'checkbox';
+    check.checked = originalHidden.has(id);
+    check.addEventListener('change', onChange);
+    const option = element('label', undefined, 'form-trait-applicability');
+    option.append(check, '不适用');
+    field.parentElement.classList.add('form-shared-trait-row');
+    field.after(option);
+    sharedRows.set(id, {field, check});
+    return field;
+  }
+  shared.traits.forEach(({id, text}) => addShared(text, id));
+
+  const extra = element('div', undefined, 'trait-list');
+  const addExtraButton = wardrobeButton(singleForm ? '添加特征' : '添加独有特征', () => addExtra('').focus());
+  const addExtra = value => appendTraitRow(extra, value, () => { onChange(); addExtraButton.focus(); });
+  (change.traits || []).forEach(addExtra);
+
+  function readShared() {
+    return {...shared, traits: [...sharedRows].flatMap(([id, {field}]) => {
+      const text = field.value.trim();
+      return text ? [{id, text}] : [];
+    })};
+  }
+
+  function read() {
+    const values = {};
+    const colors = {};
+    for (const [key, {mode, body, custom, absentValue}] of choices) {
+      if (mode.value === 'inherit') continue;
+      if (body) values[key] = custom.trim();
+      else colors[key] = mode.value === 'absent' ? absentValue : custom.trim();
+    }
+    if (Object.keys(colors).length) values.colors = colors;
+    const hiddenTraits = [...sharedRows].filter(([, {field, check}]) => check.checked && field.value.trim()).map(([id]) => id);
+    if (hiddenTraits.length) values.hidden_traits = hiddenTraits;
+    const traits = [...extra.querySelectorAll('[data-character-trait]')].map(field => field.value.trim()).filter(Boolean);
+    if (traits.length) values.traits = traits;
+    return values;
+  }
+
+  const sharedActions = element('div', undefined, 'card-actions');
+  sharedActions.append(addSharedButton);
+  const extraActions = element('div', undefined, 'card-actions');
+  extraActions.append(addExtraButton);
+  panel.append(element('h4', '外貌'), element('p', '适用共享时，编辑输入框会更新组内共享值。', 'hint'),
+    colors, bodyField, element('strong', '共享特征'), sharedTraits, sharedActions,
+    element('strong', singleForm ? '其他外貌' : '独有特征'), extra, extraActions);
+  for (const list of [sharedTraits, extra]) list.addEventListener('input', onChange);
+  return {panel, read, readShared};
+}
+
+function openFormWardrobeCopy(projectId, key, groups, current, outgoing, applyDraft) {
+  const title = outgoing ? '复制到其他形态' : '从其他形态复制';
+  const dialog = element('dialog', undefined, 'panel appearance-version-dialog');
+  dialog.setAttribute('aria-label', title);
+  const form = element('form', undefined, 'form-section');
+  const select = element('select');
+  select.required = true;
+  select.append(new Option('请选择形态', ''), ...Object.entries(groups).filter(([id]) => id !== current)
+    .map(([id, group]) => new Option(group.name, id)));
+  const feedback = element('p', '', 'hint');
+  feedback.setAttribute('role', 'status');
+  const result = element('div', undefined, 'form-copy-preview');
+  const footer = element('div', undefined, 'card-actions');
+  const preview = element('button', '预览复制');
+  const apply = wardrobeButton('复制到衣柜草稿', () => {
+    if (!draft) return;
+    applyDraft(draft.target, draft.wardrobe);
+    dialog.close();
+  });
+  apply.disabled = true;
+  let draft;
+  select.addEventListener('change', () => {
+    draft = null;
+    apply.disabled = true;
+    result.replaceChildren();
+    feedback.textContent = '';
+  });
+  form.addEventListener('submit', async event => {
+    event.preventDefault();
+    if (preview.disabled) return;
+    const source = outgoing ? current : select.value;
+    const target = outgoing ? select.value : current;
+    draft = null;
+    apply.disabled = select.disabled = preview.disabled = true;
+    result.replaceChildren();
+    feedback.classList.remove('error');
+    feedback.textContent = '正在检查服装组和套装引用…';
+    try {
+      const copied = await http(route(projectId, 'copy-form-wardrobe'), {
+        character: key, source: groups[source].wardrobe, target: groups[target].wardrobe,
+      });
+      if (!dialog.open) return;
+      draft = {target, wardrobe: copied.wardrobe};
+      const {groups: groupCount, items, outfits} = copied.added;
+      feedback.textContent = copied.changed ? `新增 ${groupCount} 个服装组、${items} 件单品、${outfits} 套搭配。`
+        : '目标形态已包含可复制的内容。';
+      const changes = element('ul');
+      for (const rename of copied.renamed) {
+        changes.append(element('li', `${rename.kind}重名，「${rename.before}」复制为「${rename.after}」。`));
+      }
+      const destination = groups[target].wardrobe;
+      for (const [field, label, name] of [['groups', '服装组', 'label'], ['items', '单品', 'prompt'], ['outfits', '套装', 'name']]) {
+        const ids = new Set(destination[field].map(row => row.id));
+        const additions = copied.wardrobe[field].filter(row => !ids.has(row.id));
+        for (const row of additions) changes.append(element('li', `${label} · ${row[name]}`));
+      }
+      if (copied.reused.length) changes.append(element('li', '沿用目标衣柜中的同款单品 · ' + copied.reused.join('、')));
+      if (changes.childElementCount) result.append(changes);
+      apply.disabled = !copied.changed;
+    } catch (error) {
+      feedback.textContent = error.message;
+      feedback.classList.add('error');
+    } finally {
+      select.disabled = preview.disabled = false;
+    }
+  });
+  footer.append(preview, apply, wardrobeButton('关闭', () => dialog.close()));
+  form.append(element('h3', title), wardrobeLabel(outgoing ? '目标形态' : '来源形态', select), feedback, result, footer);
+  dialog.append(form);
+  document.body.append(dialog);
+  dialog.addEventListener('close', () => dialog.remove(), {once: true});
+  dialog.showModal();
+}
+
+function drawFormTabs(tabList, panel, idPrefix, entries, active, select) {
+  const buttons = entries.map(([id, label], index) => {
+    const tab = wardrobeButton(label, () => select(id));
+    tab.id = idPrefix + '-' + index;
+    tab.setAttribute('role', 'tab');
+    tab.setAttribute('aria-selected', String(id === active));
+    tab.setAttribute('aria-controls', panel.id);
+    tab.tabIndex = id === active ? 0 : -1;
+    tab.addEventListener('keydown', event => {
+      const position = {ArrowLeft: (index + entries.length - 1) % entries.length,
+        ArrowRight: (index + 1) % entries.length, Home: 0, End: entries.length - 1}[event.key];
+      if (position === undefined) return;
+      event.preventDefault();
+      select(entries[position][0]);
+    });
+    return tab;
+  });
+  tabList.replaceChildren(...buttons);
+  const selected = tabList.querySelector('[aria-selected="true"]');
+  if (selected) panel.setAttribute('aria-labelledby', selected.id);
+  else panel.removeAttribute('aria-labelledby');
+}
+
+function drawGroupedCardEditor(key, card, allowRedraw) {
+  const projectId = project.id;
+  const groupDrafts = structuredClone(card.form_groups);
+  const names = Object.fromEntries(appearanceVersionChoices(card));
+  let groupId = Object.keys(groupDrafts).find(id => Object.hasOwn(groupDrafts[id].forms, ''));
+  const selectedForms = new Map();
+  const editor = element('article', undefined, 'card-editor panel');
+  editor.dataset.cardId = key;
+  editor.append(element('h3', characterLabel(card)), drawCardIdentity(card));
+  if (card.aliases?.length) editor.append(element('p', '其他称谓 ' + card.aliases.join('、'), 'hint'));
+  const tag = editor.querySelector('[data-character-tag]');
+  const idPrefix = 'forms-' + encodeURIComponent(key);
+  const groupTabs = element('div', undefined, 'form-tabs');
+  groupTabs.setAttribute('role', 'tablist');
+  groupTabs.setAttribute('aria-label', '形态组');
+  const tabs = element('div', undefined, 'form-tabs');
+  tabs.setAttribute('role', 'tablist');
+  tabs.setAttribute('aria-label', '具体形态');
+  const groupContent = element('div', undefined, 'card-shared-fields');
+  groupContent.id = idPrefix + '-group';
+  groupContent.setAttribute('role', 'tabpanel');
+  const formPanel = element('div', undefined, 'card-shared-fields');
+  formPanel.id = idPrefix + '-form';
+  formPanel.setAttribute('role', 'tabpanel');
+  const preview = element('pre');
+  const groupName = element('input');
+  Object.assign(groupName, {maxLength: 60, required: true});
+  const subjectKind = subjectKindSelect();
+  const formKind = element('select');
+  formKind.append(new Option('未判定', 'unknown'), new Option('人形生物', 'humanoid'), new Option('非人形生物', 'nonhumanoid'));
+  const groupIdentity = element('div', undefined, 'field-row form-group-identity');
+  groupIdentity.append(wardrobeLabel('组名', groupName), wardrobeLabel('组内出镜主体', subjectKind),
+    wardrobeLabel('组内形态', formKind));
+  groupContent.append(groupIdentity, tabs, formPanel);
+  if (allowRedraw) appendCardRedraw(editor);
+  editor.append(groupTabs, groupContent);
+  const paused = editingCards && project.can_edit_paused_cards;
+  const apiKey = () => $(paused ? 'resume-key' : 'card-key');
+  let appearanceEditor, clothing, policy;
+  const group = () => groupDrafts[groupId];
+  const versionId = () => selectedForms.get(groupId) ?? null;
+  const readAppearance = () => ({...inheritedAppearance({...appearanceEditor.readShared(), form_kind: formKind.value},
+    {...appearanceEditor.read(), clothing_policy: policy.value}), tag: tag.value.trim()});
+  function updatePreview() {
+    if (!appearanceEditor) return;
+    const appearance = readAppearance();
+    const colors = Object.values(appearance.colors).filter(value => !colorNotApplicable(value));
+    preview.textContent = [appearance.tag, appearance.body_form, ...colors, ...appearance.traits].filter(Boolean).join(', ');
+  }
+  function saveDraft() {
+    const current = group();
+    current.name = groupName.value.trim();
+    current.subject_kind = subjectKind.value;
+    current.shared.form_kind = formKind.value;
+    if (!appearanceEditor) return;
+    current.shared = {...appearanceEditor.readShared(), form_kind: formKind.value};
+    current.forms[versionId()] = {clothing_policy: policy.value, wardrobe: clothing.read(), ...appearanceEditor.read()};
+    const ids = new Set(current.shared.traits.map(trait => trait.id));
+    for (const form of Object.values(current.forms)) {
+      if (!form.hidden_traits) continue;
+      form.hidden_traits = form.hidden_traits.filter(id => ids.has(id));
+      if (!form.hidden_traits.length) delete form.hidden_traits;
+    }
+  }
+  function drawTabs() {
+    const entries = Object.keys(names).filter(id => Object.hasOwn(group().forms, id)).map(id => {
+      const count = card.appearance_version_counts?.[id] || 0;
+      return [id, names[id] + (id ? '' : '（默认）') + ' · ' + count + ' 幕'];
+    });
+    tabs.hidden = !entries.length;
+    drawFormTabs(tabs, formPanel, idPrefix + '-form-tab', entries, versionId(), id => {
+      if (id === versionId()) return;
+      saveDraft();
+      selectedForms.set(groupId, id);
+      drawTabs();
+      drawForm();
+      tabs.querySelector('[aria-selected="true"]')?.focus();
+    });
+  }
+  function copyWardrobe(version, outgoing) {
+    saveDraft();
+    const entries = {};
+    for (const [id, group] of Object.entries(groupDrafts)) {
+      for (const [formId, form] of Object.entries(group.forms)) {
+        entries['v:' + formId] = {name: group.name + ' / ' + names[formId], wardrobe: form.wardrobe, form};
+      }
+      if (!outgoing && group.wardrobe) {
+        entries['g:' + id] = {name: group.name + '（旧组衣柜）', wardrobe: group.wardrobe};
+      }
+    }
+    const current = 'v:' + version;
+    openFormWardrobeCopy(projectId, key, entries, current, outgoing, (target, wardrobe) => {
+      entries[target].form.wardrobe = wardrobe;
+      if (target === current) drawForm();
+      notice('已复制到「' + entries[target].name + '」的衣柜草稿，随角色卡一起保存。');
+    });
+  }
+  function drawForm() {
+    const version = versionId();
+    appearanceEditor = null;
+    if (version === null) {
+      formPanel.replaceChildren(element('p', '此形态组暂无形态。', 'hint'), wardrobeButton('删除空组', () => {
+        saveDraft();
+        if ((group().wardrobe?.items.length || group().wardrobe?.groups.length) &&
+            !confirm('删除此形态组及其旧衣柜？')) return;
+        delete groupDrafts[groupId];
+        groupId = Object.keys(groupDrafts)[0];
+        drawGroup();
+      }));
+      return;
+    }
+    const form = group().forms[version];
+    appearanceEditor = drawFormAppearance(group().shared, form, updatePreview, Object.keys(names).length === 1);
+    policy = clothingPolicySelect(form.clothing_policy);
+    clothing = attachCardWardrobe(key, {...card, wardrobe: form.wardrobe}, readAppearance, apiKey, paused);
+    const copyButtons = [];
+    if (Object.keys(names).length > 1) {
+      copyButtons.push(wardrobeButton('复制到其他形态', () => copyWardrobe(version, true)));
+    }
+    if (Object.keys(names).length > 1 || Object.values(groupDrafts).some(group => group.wardrobe)) {
+      copyButtons.push(wardrobeButton('从其他形态复制', () => copyWardrobe(version, false)));
+    }
+    clothing.controls.append(...copyButtons);
+    const destination = element('select');
+    destination.append(new Option('选择形态组', ''), ...Object.entries(groupDrafts).filter(([id]) => id !== groupId)
+      .map(([id, group]) => new Option(group.name, id)), new Option('新建形态组', 'new'));
+    const moveHint = element('p', '', 'hint');
+    moveHint.setAttribute('role', 'status');
+    moveHint.hidden = true;
+    const controls = element('div', undefined, 'card-actions');
+    const manage = remove => {
+      saveDraft();
+      openAppearanceVersion(projectId, key, {...card, form_groups: groupDrafts}, version, remove);
+    };
+    controls.append(wardrobeButton('重命名形态', () => manage(false)),
+      wardrobeButton('预览角色', () => openCharacterPreview(projectId, key, card, editor, apiKey, paused)));
+    if (Object.keys(names).length > 1) controls.append(wardrobeButton('删除此形态', () => manage(true)));
+    destination.addEventListener('change', () => {
+      if (!destination.value) return;
+      moveHint.hidden = true;
+      saveDraft();
+      const previous = group().forms[version];
+      const effective = inheritedAppearance(group().shared, previous);
+      const change = {clothing_policy: previous.clothing_policy, wardrobe: previous.wardrobe};
+      let target = destination.value;
+      if (target === 'new') {
+        target = wardrobeId();
+        const used = new Set(Object.values(groupDrafts).map(group => group.name));
+        let label = names[version];
+        for (let suffix = 2; used.has(label); suffix++) label = names[version].slice(0, 54) + '（' + suffix + '）';
+        const {clothing_policy, traits, ...shared} = effective;
+        groupDrafts[target] = {name: label, forms: {}, subject_kind: group().subject_kind,
+          shared: {...shared, traits: traits.map(text => ({id: wardrobeId(), text}))}};
+      } else {
+        const destinationGroup = groupDrafts[target];
+        const shared = destinationGroup.shared;
+        if (destinationGroup.subject_kind !== group().subject_kind ||
+          (effective.form_kind !== 'unknown' && shared.form_kind !== 'unknown' && effective.form_kind !== shared.form_kind)) {
+          destination.value = '';
+          moveHint.textContent = '请选择出镜主体和人形／非人形分类相容的形态组。';
+          moveHint.hidden = false;
+          return;
+        }
+        if (effective.body_form !== shared.body_form) change.body_form = effective.body_form;
+        const colors = Object.fromEntries(Object.entries(effective.colors).filter(([field, color]) => color !== shared.colors[field]));
+        const sharedTexts = new Set(shared.traits.map(trait => trait.text));
+        const hidden = shared.traits.filter(trait => !effective.traits.includes(trait.text)).map(trait => trait.id);
+        const traits = effective.traits.filter(text => !sharedTexts.has(text));
+        if (Object.keys(colors).length) change.colors = colors;
+        if (hidden.length) change.hidden_traits = hidden;
+        if (traits.length) change.traits = traits;
+      }
+      delete group().forms[version];
+      selectedForms.delete(groupId);
+      groupDrafts[target].forms[version] = change;
+      groupId = target;
+      selectedForms.set(target, version);
+      drawGroup();
+    });
+    formPanel.replaceChildren(wardrobeLabel('移动此形态到', destination), moveHint, appearanceEditor.panel,
+      controls, element('p', '生效的外貌提示词', 'hint'), preview,
+      wardrobeLabel('本形态服装策略', policy), clothing.panel);
+    updatePreview();
+  }
+  function drawGroup() {
+    const current = group();
+    drawFormTabs(groupTabs, groupContent, idPrefix + '-group-tab', Object.entries(groupDrafts)
+      .map(([id, group]) => [id, group.name]), groupId, id => {
+      if (id === groupId) return;
+      saveDraft();
+      groupId = id;
+      drawGroup();
+      groupTabs.querySelector('[aria-selected="true"]')?.focus();
+    });
+    groupName.value = current.name;
+    subjectKind.value = current.subject_kind || card.subject_kind || 'individual';
+    formKind.value = current.shared.form_kind;
+    if (!Object.hasOwn(current.forms, versionId())) selectedForms.set(groupId, Object.keys(current.forms)[0] ?? null);
+    drawTabs();
+    drawForm();
+  }
+  groupName.addEventListener('input', () => { groupTabs.querySelector('[aria-selected="true"]').textContent = groupName.value; });
+  tag.addEventListener('input', updatePreview);
+  editor.readAppearance = readAppearance;
+  editor.readSubjectKind = () => subjectKind.value;
+  editor.readWardrobe = () => clothing.read();
+  editor.readFormGroups = () => { saveDraft(); return groupDrafts; };
+  editor.readChanges = () => {
+    saveDraft();
+    const changes = {};
+    if (JSON.stringify(groupDrafts) !== JSON.stringify(card.form_groups)) changes.form_groups = groupDrafts;
+    if (tag.value.trim() !== savedCard(card).tag) changes.tag = tag.value.trim();
+    return changes;
+  };
+  drawGroup();
+  if (project.status === 'review_cards') groupTabs.before(drawAppearanceVersions(projectId, key, card, drawTabs));
+  return editor;
+}
+
+function castCountFields(scene, state) {
+  const panel = element('div', undefined, 'field-row');
+  const inputs = new Map();
+  for (const key of scene.cast) {
+    if ((scene.cast_subject_kinds?.[key] || state.cards[key].subject_kind) === 'group') continue;
+    const field = element('input');
+    Object.assign(field, { type: 'number', min: '1', max: state.max_cast_copies, required: true });
+    field.value = scene.cast_counts?.[key] || 1;
+    field.defaultValue = field.value;
+    inputs.set(key, field);
+    panel.append(wardrobeLabel(characterLabel(state.cards[key]) + ' · 出镜数量', field));
+  }
+  return {panel, read: (versions) => {
+    const applicable = [...inputs].filter(([key]) => {
+      if (!Object.hasOwn(versions, key)) return true;
+      const card = state.cards[key];
+      const version = versions[key];
+      const part = card.appearance_versions?.[version];
+      const kind = formGroupFor(card, version)?.subject_kind ||
+        part?.subject_kind || part?.profile?.subject_kind || card.subject_kind;
+      return kind !== 'group';
+    });
+    return applicable.some(([, field]) => field.value !== field.defaultValue)
+      ? Object.fromEntries(applicable.map(([key, field]) => [key, field.valueAsNumber])) : null;
+  }};
+}
+
 function drawScenePlan(state) {
   const review = state.status === 'review_cards';
   $('scene-plan').hidden = !review;
-  $('card-form').hidden = review && !state.scenes.length;
+  $('card-form').hidden = false;
   if (!review) return;
   const rows = state.scene_exceptions || [];
   const skipped = rows.reduce((sum, row) => sum + row.skipped, 0);
   const missing = rows.reduce((sum, row) => sum + row.missing, 0);
+  $('card-form').hidden = !state.scenes.length && !missing;
+  $('supplement-scenes').hidden = !missing;
+  const result = state.supplement_result;
+  const feedback = $('supplement-feedback');
+  feedback.textContent = result ? `补提取完成 · 新增 ${result.added} 幕 · AI 留空 ${result.skipped} 幕` : '';
+  feedback.classList.remove('error');
   $('scene-plan-totals').textContent = [
     '原定 ' + (state.target + skipped) + ' 幕', '已选 ' + state.scenes.length + ' 幕',
     'AI 留空 ' + skipped + ' 幕', '仍缺 ' + missing + ' 幕',
@@ -828,9 +1740,9 @@ function drawScenePlan(state) {
 }
 
 function drawCardReview(state) {
-  const cards = Object.entries(state.cards);
+  const cards = orderedCardEntries(state);
   const paused = editingCards && state.can_edit_paused_cards;
-  const allowRedraw = paused && state.operation !== 'analyze';
+  const allowRedraw = paused && !['analyze', 'supplement'].includes(state.operation);
   let message = '已选场景没有需要审核的角色卡，可以直接出图。';
   if (cards.length) {
     message = '逐条调整外貌特征。';
@@ -846,12 +1758,11 @@ function drawCardReview(state) {
   $('redraw-changed-cards').disabled = !ready;
   $('save-cards').textContent = ready ? '仅保存角色卡' : '保存角色卡';
   $('card-review-summary').textContent = message;
-  $('generate').hidden = state.status === 'ready';
+  $('generate').hidden = state.status === 'ready' || (state.status === 'review_cards' && !state.scenes.length);
   $('card-key-field').hidden = paused;
   $('resume-without-cards').hidden = !paused;
   $('generate').textContent = allowRedraw ? '保存并继续' : editingCards
     ? '保存并继续分析' : '开始出图并自动导出';
-  $('card-key').value = keys.get(state.id) || '';
   $('save-cards').hidden = !cards.length;
   $('card-feedback').textContent = '';
   $('card-feedback').classList.remove('error');
@@ -859,37 +1770,60 @@ function drawCardReview(state) {
 }
 
 function updateRerenderButtons() {
-  $('rerender').disabled = $('rerender-bottom').disabled = marked.size === 0;
+  for (const id of ['rerender', 'rerender-bottom']) {
+    const button = $(id);
+    button.disabled = marked.size === 0;
+    button.textContent = marked.size ? '重绘勾选场景（' + marked.size + ' 幕）' : '重绘勾选场景';
+  }
+}
+
+function updateReviewTotals() {
+  $('review-meta').textContent = `已选 ${project.review_stats.selected} 张 · 目标 ${project.target} 张`;
+  updateRerenderButtons();
+  updateHqPanel();
 }
 
 function drawReview() {
-  const scenes = project.scenes;
-  const selected = scenes.filter((scene) => !scene.skipped && scene.selected).length;
-  $('review-meta').textContent = `已选 ${selected} 张 · 目标 ${project.target} 张`;
-  updateRerenderButtons();
-  const cards = Object.values(project.cards);
+  const cards = orderedCardEntries(project).map(([, card]) => card);
   $('cards-panel').hidden = !cards.length;
   $('cards').replaceChildren(...cards.map((card) => {
     const row = element('div', undefined, 'card-line');
-    row.append(element('strong', characterLabel(card) + (card.inferred ? ' · 含补全外貌' : '')), element('p', card.appearance));
+    const kind = formGroupFor(card, '')?.subject_kind || card.subject_kind;
+    row.append(element('strong', characterLabel(card) + (kind === 'group' ? ' · 群体' : '') +
+      (card.inferred ? ' · 含补全外貌' : '')), element('p', card.appearance));
     return row;
   }));
-  const redrawIds = new Set(project.last_redraw?.ids);
-  const filter = $('scene-filter');
-  filter.querySelector('option[value="redrawn"]').hidden = !redrawIds.size;
-  const visible = scenes.filter((scene) => filter.value === 'all'
-    || (filter.value === 'redrawn' && redrawIds.has(scene.id))
-    || (filter.value === 'selected' && scene.selected && !scene.skipped)
+  drawReviewPage();
+}
 
-    || (filter.value === 'unselected' && !scene.selected && !scene.skipped)
-    || (filter.value === 'skipped' && scene.skipped));
-  $('scenes').replaceChildren(...(visible.length ? visible.map(drawScene) : [element('p', '当前没有场景。', 'hint')]));
-  updateHqPanel();
+function drawReviewPage(keepCards = false, exclude = '') {
+  const info = project.review_page;
+  const filter = $('scene-filter');
+  filter.querySelector('option[value="redrawn"]').hidden = !project.last_redraw?.ids.length;
+  filter.value = info.filter;
+  reviewPageSize.value = info.page_size;
+  for (const pager of reviewPagers) {
+    const input = pager.querySelector('input[name="page"]');
+    input.value = info.page;
+    input.max = info.pages;
+    input.disabled = info.pages <= 1;
+    pager.querySelector('[data-page-total]').textContent = '共 ' + info.pages + ' 页 · ' + info.total + ' 幕';
+    pager.querySelector('button[type="submit"]').disabled = input.disabled;
+    pager.querySelector('[data-page-step="-1"]').disabled = info.page <= 1;
+    pager.querySelector('[data-page-step="1"]').disabled = info.page >= info.pages;
+  }
+  const list = $('scenes');
+  const existing = keepCards ? new Map([...list.children].map(card => [card.dataset.sceneId, card])) : new Map();
+  existing.delete(exclude);
+  const cards = project.scenes.map(scene => existing.get(scene.id) || drawScene(scene));
+  list.replaceChildren(...(cards.length ? cards : [element('p', '当前没有场景。', 'hint')]));
+  updateReviewTotals();
 }
 
 function drawScene(scene) {
   const id = project.id;
   const article = element('article', undefined, 'panel scene');
+  article.dataset.sceneId = scene.id;
   const header = element('div', undefined, 'scene-header');
   const heading = element('div');
   heading.append(element('h3', scene.title), element('p', `${scene.chapter_title} · ${scene.anchor}${scene.skipped ? ' · 已跳过' : ''}`, 'hint'));
@@ -905,6 +1839,7 @@ function drawScene(scene) {
   });
   label.append(checkbox, ' 重绘');
   const skip = element('button', scene.skipped ? '恢复插图' : '跳过此幕');
+  skip.dataset.sceneControl = 'skip';
   skip.addEventListener('click', () => changeScene(id, { id: scene.id, skipped: !scene.skipped }));
   const latest = scene.candidates.filter(c => c.status === 'done' && c.file &&
     (c.card_revision ?? 0) === (scene.card_revision ?? 0));
@@ -954,6 +1889,7 @@ function drawScene(scene) {
       const choose = element('button', selected
         ? (scene.manual_selection ? '已锁定 · 解除锁定' : '已选 · 锁定此图') : '选用候选 ' + (index + 1));
       choose.type = 'button';
+      choose.dataset.sceneControl = candidate.id;
       choose.addEventListener('click', () => {
         if (selected && scene.manual_selection) changeScene(id, { id: scene.id, unlock: true }, '已解除锁定，当前选图保持不变。');
         else changeScene(id, { id: scene.id, selected: candidate.id });
@@ -969,12 +1905,16 @@ function drawScene(scene) {
     if (candidate.positive && candidate.negative) {
       const info = element('details', undefined, 'candidate-info');
       info.append(element('summary', '实际提示词与造型'));
-      for (const line of describeLooks(candidate.looks, project.cards, candidate.clothing)) {
+      const candidateCards = candidate.cast_slots
+        ? Object.fromEntries(candidate.cast_slots.map(([key, card], index) => [key, {
+          name: `Person ${index + 1} · ${project.cards[card]?.name || card}`,
+        }])) : project.cards;
+      for (const line of describeLooks(candidate.looks, candidateCards, candidate.clothing)) {
         info.append(element('p', line, 'hint'));
       }
       for (const [key, items] of Object.entries(candidate.plot_items || {})) {
         for (const item of items) {
-          const name = project.cards[key]?.name || key;
+          const name = candidateCards[key]?.name || key;
           info.append(element('p', `${name}　${item.prompt}（${plotStatus(item)}）`, 'hint'));
         }
       }
@@ -991,10 +1931,19 @@ function drawScene(scene) {
   const details = element('details');
   const form = element('form', undefined, 'edit-prompts');
   const fields = {};
-  const pendingPlot = Object.values(scene.plot_status || {}).flat()
-    .filter((item) => !['applied', 'disabled'].includes(item.status)).length;
-  const editLabel = pendingPlot ? `调整提示词与本幕造型（${pendingPlot} 项剧情道具待确认）` : '调整提示词与本幕造型';
+  const pendingPlot = pendingPlotCount(scene);
+  const pendingClothes = Object.entries(scene.wardrobe_status || {}).reduce((count, [person, decisions]) => count +
+    Object.entries(decisions).filter(([item, decision]) => decision.state === 'uncertain' &&
+      !scene.manual_wardrobe_adjustments?.[person]?.[item]).length, 0);
+  const pendingLabels = [pendingPlot && `${pendingPlot} 项剧情道具`, pendingClothes && `${pendingClothes} 件服装`].filter(Boolean);
+  const editLabel = pendingLabels.length ? `调整提示词与本幕造型（${pendingLabels.join('、')}待确认）` : '调整提示词与本幕造型';
   details.append(element('summary', editLabel));
+  if (scene.visual_context) {
+    for (const [key, name] of [['location', '地点'], ['time', '时间'], ['lighting', '光线']]) {
+      const value = scene.visual_context[key];
+      form.append(element('p', name + ' · ' + (value ? `${value.text}（${value.anchor} ${value.quote}）` : '原文未确认'), 'hint'));
+    }
+  }
   for (const [key, label] of [['positive', '正向正文'], ['negative', '负向正文']]) {
     const labelNode = element('label', label);
     const field = element('textarea');
@@ -1006,11 +1955,37 @@ function drawScene(scene) {
     form.append(labelNode);
   }
   const actors = new Map();
+  const versionInputs = new Map();
   const clothingInputs = new Map();
   const plotEditors = new Map();
-  for (const [index, key] of scene.cast.entries()) {
+  const slots = scene.cast_slots || scene.cast.map(key => [key, key]);
+  const sceneCards = Object.fromEntries(slots.map(([slot, id]) => {
+    const saved = project.cards[id];
+    const card = {...saved, subject_kind: scene.cast_subject_kinds?.[slot] || saved.subject_kind};
+    const version = scene.resolved_cast_versions?.[slot] || '';
+    const group = formGroupFor(card, version);
+    if (!group) return [slot, card];
+    const appearance = inheritedAppearance(group.shared, group.forms[version]);
+    return [slot, {...card, wardrobe: group.forms[version].wardrobe, editable_appearance: appearance}];
+  }));
+  const countEditor = castCountFields(scene, project);
+  if (countEditor.panel.childElementCount) form.append(countEditor.panel);
+  for (const [index, [key]] of slots.entries()) {
+    const card = sceneCards[key];
     const section = element('fieldset', undefined, 'scene-person');
-    section.append(element('legend', 'Person ' + (index + 1) + ' · ' + characterLabel(project.cards[key])));
+    section.append(element('legend', 'Person ' + (index + 1) + ' · ' + characterLabel(card) +
+      (card.subject_kind === 'group' ? ' · 群体' : '')));
+    if (Object.keys(card.appearance_versions || {}).length) {
+      const select = sceneAppearanceSelect(card, scene, key);
+      section.append(wardrobeLabel('本幕外貌版本', select));
+      versionInputs.set(key, select);
+    }
+    if (scene.cast_form_fallback?.[key]) section.append(element('p', '按默认形态绘制', 'hint'));
+    const evidence = scene.cast_form_evidence?.[key];
+    if (evidence) {
+      const label = evidence.source === 'continuity' ? '沿用形态依据' : '形态依据';
+      section.append(element('p', `${label} · ${evidence.anchor} ${evidence.quote}`, 'hint'));
+    }
     const row = scene.people?.[key];
     const inputs = {};
     for (const [field, title] of [['position', '站位'], ['action', '动作'], ['props', '道具（每行一项）']]) {
@@ -1023,7 +1998,18 @@ function drawScene(scene) {
       section.append(label);
       inputs[field] = input;
     }
-    if (!project.cards[key].wardrobe?.enabled) {
+    const camera = [['正面', 'front view'], ['斜前方', 'three-quarter front view'], ['侧面', 'side view'],
+      ['斜后方', 'three-quarter rear view'], ['背面', 'back view'], ['不适用', 'not applicable']];
+    for (const [field, title, choices] of [['camera_view', '身体与镜头角度', camera],
+      ['head_view', '头部与镜头角度', [...camera, ['头部在画外', 'head out of frame'], ['头部被遮挡', 'head obscured']]]]) {
+      const input = element('select');
+      input.append(new Option('使用已有提示词', ''), ...choices.map(([label, value]) => new Option(label, value)));
+      input.value = row?.[field] || '';
+      input.defaultValue = input.value;
+      section.append(wardrobeLabel(title, input));
+      inputs[field] = input;
+    }
+    if (!card.wardrobe?.enabled && savedCard(card).clothing_policy !== 'none') {
       const label = element('label', '本幕服装（自由文本）');
       const input = element('textarea');
       input.rows = 2;
@@ -1036,7 +2022,7 @@ function drawScene(scene) {
     }
     const plot = buildPlotEditor(scene.plot_items?.[key] || [],
       new Map((scene.plot_status?.[key] || []).map((item) => [item.id, item])),
-      [...project.wardrobe_groups, ...(project.cards[key].wardrobe?.groups || [])]);
+      [...project.wardrobe_groups, ...(card.wardrobe?.groups || [])]);
     section.append(plot.panel);
     plotEditors.set(key, plot);
     actors.set(key, inputs);
@@ -1046,23 +2032,25 @@ function drawScene(scene) {
   let lookEditor;
   details.addEventListener('toggle', () => {
     if (!details.open || lookEditor) return;
-    lookEditor = buildSceneWardrobe(scene, project.cards, project.wardrobe_groups);
+    const dressed = slots.filter(([key]) => savedCard(sceneCards[key]).clothing_policy !== 'none').map(([key]) => key);
+    lookEditor = buildSceneWardrobe({ ...scene, cast: dressed }, sceneCards, project.wardrobe_groups);
     looks.append(lookEditor.panel);
   });
-  for (const line of describeLooks(scene.looks, project.cards)) form.append(element('p', line, 'hint'));
+  for (const line of describeLooks(scene.looks, sceneCards)) form.append(element('p', line, 'hint'));
   form.append(looks, element('p', '程序会把每人的角色卡、本幕服装和场景动作放在一起。', 'hint'));
   const controls = element('div', undefined, 'card-actions');
   const save = element('button', '保存设置');
   const render = element('button', '重绘此幕');
   const shuffle = element('button', '随机换装并重绘');
-  const needsPlot = scene.cast.some((key) => !Object.hasOwn(scene.plot_items || {}, key));
+  const needsPlot = slots.some(([key]) => !Object.hasOwn(scene.plot_items || {}, key));
   const detect = element('button', needsPlot ? '重写提示词、识别剧情道具并重绘' : '重写提示词并重绘');
   render.value = 'render';
   render.className = 'primary';
   shuffle.value = 'shuffle';
   detect.value = 'detect';
-  shuffle.hidden = !scene.cast.some((key) => project.cards[key].wardrobe?.enabled && project.cards[key].wardrobe.items.length);
-  detect.hidden = !needsPlot && !Object.values(scene.clothing || {}).some((row) => row.text && !row.manual);
+  shuffle.hidden = !slots.some(([key]) => sceneCards[key].wardrobe?.enabled && sceneCards[key].wardrobe.items.length &&
+    savedCard(sceneCards[key]).clothing_policy === 'auto');
+  detect.hidden = !scene.cast.length;
   controls.append(save, render, shuffle, detect);
   const feedback = element('p', '', 'hint');
   feedback.setAttribute('role', 'status');
@@ -1072,11 +2060,17 @@ function drawScene(scene) {
     action(async () => {
       const method = event.submitter?.value;
       const values = {};
+      const versions = Object.fromEntries([...versionInputs].filter(([, field]) =>
+        !field.options[field.selectedIndex].defaultSelected).map(([slot, field]) => [slot, field.value]));
+      if (Object.keys(versions).length) values.cast_versions = versions;
+      const counts = countEditor.read(versions);
+      if (counts) values.cast_counts = counts;
       const changedActors = [...actors.values()].some((row) =>
         Object.values(row).some((field) => field.value !== field.defaultValue));
       if (changedActors) {
         values.people = Object.fromEntries([...actors].map(([key, row]) => [key, {
           position: row.position.value, action: row.action.value,
+          camera_view: row.camera_view.value, head_view: row.head_view.value,
           props: row.props.value.split(/\r?\n/).map((line) => line.trim()).filter(Boolean),
         }]));
       }
@@ -1086,6 +2080,8 @@ function drawScene(scene) {
       }
       const changes = lookEditor?.read() || {};
       if (Object.keys(changes).length) values.looks = changes;
+      const adjustments = lookEditor?.readAdjustments() || {};
+      if (Object.keys(adjustments).length) values.manual_wardrobe_adjustments = adjustments;
       const clothing = Object.fromEntries([...clothingInputs].filter(([, input]) => input.value !== input.defaultValue)
         .map(([key, input]) => [key, input.value.trim()]));
       if (Object.keys(clothing).length) values.clothing = clothing;
@@ -1102,13 +2098,15 @@ function drawScene(scene) {
           if (method === 'shuffle') values.shuffle = true;
           if (method === 'detect') values.detect_plot = true;
           feedback.textContent = '正在提交重绘任务…';
+          const focus = { sceneId: scene.id, filter: project.review_page?.filter || 'all' };
           await http(route(id, 'rerender'), { ids: [scene.id], count: Number(count.value), scope: 'scene',
-            key: $('review-key').value.trim(), edits: { [scene.id]: values } });
+            score: $('rerender-score').checked, key: rememberKey(id, $('review-key').value), edits: { [scene.id]: values } });
+          sessionStorage.setItem(reviewFocusKey(id), JSON.stringify(focus));
+          await openProject(id);
         } else {
-          await http(route(id, 'scene'), { id: scene.id, ...values });
+          await refreshChangedScene(id, { id: scene.id, ...values }, true);
           notice('已保存此幕的提示词和搭配。');
         }
-        await openProject(id);
       } catch (error) {
         feedback.textContent = error.message;
         feedback.classList.add('error');
@@ -1127,13 +2125,37 @@ async function refreshList() {
   list.value = selectedProject;
 }
 
+function reviewFocusKey(id) {
+  return 'epub-illustrator-redraw-focus-' + id;
+}
+
+function reviewRoute(id, page = 1, filter = 'all', redrawExport = '', focusScene = '') {
+  const query = new URLSearchParams({page, filter, page_size: reviewPageSize.value, redraw_export: redrawExport});
+  if (focusScene) query.set('focus_scene', focusScene);
+  return route(id) + '?' + query;
+}
+
 async function openProject(id, resetForm = false) {
   const version = ++viewVersion;
   clearTimeout(polling);
   selectedProject = id;
-  const next = id ? await http(route(id)) : null;
+  const same = id === project?.id;
+  const focus = id ? JSON.parse(sessionStorage.getItem(reviewFocusKey(id))) : null;
+  const next = id ? await http(reviewRoute(id, same ? project.review_page?.page : undefined,
+    focus?.filter ?? (same ? project.review_page?.filter : undefined),
+    same ? project.last_redraw?.export : undefined, focus?.sceneId)) : null;
   if (version !== viewVersion) return;
   draw(next, resetForm);
+  if (focus && (next.status === 'ready' || next.status === 'canceled')) {
+    sessionStorage.removeItem(reviewFocusKey(id));
+    if (next.status === 'ready' && next.stage === 'complete') {
+      requestAnimationFrame(() => {
+        if (version !== viewVersion) return;
+        [...$('scenes').children].find(card => card.dataset.sceneId === focus.sceneId)
+          ?.scrollIntoView({block: 'start'});
+      });
+    }
+  }
   if (next && runningStatuses.includes(next.status)) polling = setTimeout(() => poll(id), 1700);
 }
 
@@ -1166,10 +2188,57 @@ async function poll(id) {
   }
 }
 
+async function loadReviewPage(page, filter, changedScene = '') {
+  const id = project.id;
+  const result = await http(reviewRoute(id, page, filter, project.last_redraw?.export));
+  if (result.status !== 'ready') {
+    await openProject(id);
+    return;
+  }
+  Object.assign(project, result);
+  drawReviewPage(Boolean(changedScene), changedScene);
+  if (!changedScene) $('review-pager-top').scrollIntoView({block: 'nearest'});
+}
+
+function pendingPlotCount(scene) {
+  return Object.values(scene.plot_status || {}).flat()
+    .filter((item) => !['applied', 'disabled'].includes(item.status)).length;
+}
+
+async function refreshChangedScene(id, data, savedEditor = false) {
+  const result = await http(route(id, 'scene'), {...data, review_update: true});
+  const info = project.review_page;
+  const scene = result.scene;
+  const remains = info.filter === 'selected' ? scene.selected && !scene.skipped
+    : info.filter === 'unselected' ? !scene.selected && !scene.skipped
+    : info.filter === 'skipped' ? scene.skipped
+    : info.filter === 'plot_pending' ? pendingPlotCount(scene) > 0 : true;
+  if (!remains) {
+    await loadReviewPage(info.page, info.filter, scene.id);
+    return;
+  }
+  const index = project.scenes.findIndex(row => row.id === scene.id);
+  const card = [...$('scenes').children].find(node => node.dataset.sceneId === scene.id);
+  if (index >= 0 && card) {
+    project.scenes[index] = scene;
+    const replacement = drawScene(scene);
+    const details = card.lastElementChild;
+    const control = card.contains(document.activeElement) && document.activeElement.dataset.sceneControl;
+    if (savedEditor) replacement.lastElementChild.open = details.open;
+    else replacement.lastElementChild.replaceWith(details);
+    card.replaceWith(replacement);
+    if (control) {
+      [...replacement.querySelectorAll('[data-scene-control]')]
+        .find(button => button.dataset.sceneControl === control)?.focus({preventScroll: true});
+    }
+  }
+  project.review_stats = result.review_stats;
+  updateReviewTotals();
+}
+
 function changeScene(id, data, message = '已更新选图。可以导出新版 EPUB。') {
   return action(async () => {
-    await http(route(id, 'scene'), data);
-    await openProject(id);
+    await refreshChangedScene(id, data);
     notice(message);
   });
 }
@@ -1359,8 +2428,7 @@ settingsForm.addEventListener('submit', (event) => {
         }
       }
       settings.prompt_skill = await readPromptSkill(settingsForm, settings.prompt_skill);
-      const key = $('initial-key').value.trim();
-      keys.set(id, key);
+      const key = rememberKey(id, $('initial-key').value);
       const info = await http(route(id, 'start'), { settings, key });
       if (info.defaults_warning) notice(info.defaults_warning, true);
       draw({ ...project, ...info, settings });
@@ -1402,13 +2470,19 @@ $('edit-paused-cards').addEventListener('click', () => {
 function cardChanges() {
   return Object.fromEntries([...$('card-editors').children].flatMap((editor) => {
     const key = editor.dataset.cardId;
+    if (editor.readChanges) {
+      const changes = editor.readChanges();
+      return Object.keys(changes).length ? [[key, changes]] : [];
+    }
     const values = readCardEditor(editor);
     const saved = project.cards[key];
     const clothing = editor.readWardrobe();
     const changed = JSON.stringify(values) !== JSON.stringify(savedCard(saved));
+    const subjectKind = editor.querySelector('[data-subject-kind]').value;
+    if (subjectKind !== (saved.subject_kind || 'individual')) values.subject_kind = subjectKind;
     const savedClothing = { ...blankWardrobe(), ...saved.wardrobe };
     if (JSON.stringify(clothing) !== JSON.stringify(savedClothing)) values.wardrobe = clothing;
-    return changed || values.wardrobe ? [[key, values]] : [];
+    return changed || values.subject_kind || values.wardrobe ? [[key, values]] : [];
   }));
 }
 
@@ -1416,17 +2490,67 @@ function characterLabel(card) {
   return card.scope ? card.name + ' · 第 ' + card.scope + ' 章' : card.name;
 }
 
+function orderedCardEntries(state) {
+  return (state.card_order || Object.keys(state.cards)).map(key => [key, state.cards[key]]);
+}
+
 for (const id of ['merge-review-cards', 'merge-ready-cards']) {
   $(id).addEventListener('click', () => {
     if (locked || !project?.can_merge_cards) return;
     for (const field of ['merge-source', 'merge-target']) {
       $(field).replaceChildren(new Option('请选择角色', ''),
-        ...Object.entries(project.cards).map(([key, card]) => new Option(characterLabel(card), key)));
+        ...orderedCardEntries(project).map(([key, card]) => new Option(characterLabel(card), key)));
     }
-    $('merge-feedback').textContent = '';
+    $('merge-same-name').checked = false;
+    updateMergeMode();
     $('merge-dialog').showModal();
   });
 }
+function updateMergeMode() {
+  const same = $('merge-same-name').checked;
+  $('merge-source-field').hidden = $('merge-source').disabled = same;
+  for (const option of $('merge-target').options) {
+    option.disabled = same && !!project.cards[option.value]?.scope;
+  }
+  if ($('merge-target').selectedOptions[0]?.disabled) $('merge-target').value = '';
+  updateMergeFormGroups();
+  $('merge-feedback').classList.remove('error');
+  $('merge-feedback').textContent = same ? '选择全局角色，核对章节列表后再合并。' : '';
+  $('merge-form').querySelector('button[type="submit"]').textContent = same ? '核对同名角色' : '确认合并';
+}
+function mergeTargetCard() {
+  const key = $('merge-target').value;
+  const card = project.cards[key];
+  const editor = [...$('card-editors').children].find(row => row.dataset.cardId === key);
+  const groups = !$('card-review').hidden ? editor?.readFormGroups?.() : null;
+  return groups ? {...card, form_groups: groups} : card;
+}
+
+function updateMergeFormGroups() {
+  const card = mergeTargetCard();
+  const select = $('merge-form-group');
+  const groups = Object.entries(card?.form_groups || {}).filter(([, group]) => Object.keys(group.forms).length);
+  select.replaceChildren(new Option('请选择目标形态组', ''), ...groups.map(([id, group]) => new Option(group.name, id)));
+  $('merge-form-group-field').hidden = select.disabled = !groups.length;
+  if (groups.length === 1) select.value = groups[0][0];
+  updateMergeFormVersions(card);
+}
+
+function updateMergeFormVersions(card) {
+  const select = $('merge-form-version');
+  const group = card?.form_groups?.[$('merge-form-group').value];
+  const visible = !!(card?.form_groups || Object.keys(card?.appearance_versions || {}).length);
+  const versions = visible ? appearanceVersionChoices(card).filter(([id]) =>
+    !card.form_groups || group && Object.hasOwn(group.forms, id)) : [];
+  select.replaceChildren(new Option('请选择目标形态', ''), ...versions.map(([id, label]) =>
+    new Option(appearanceVersionLabel(card, id, label, false), 'v:' + id)));
+  $('merge-form-version-field').hidden = select.disabled = !visible;
+  if (versions.length === 1) select.value = 'v:' + versions[0][0];
+}
+
+$('merge-same-name').addEventListener('change', updateMergeMode);
+$('merge-target').addEventListener('change', updateMergeFormGroups);
+$('merge-form-group').addEventListener('change', () => updateMergeFormVersions(mergeTargetCard()));
 $('close-merge').addEventListener('click', () => $('merge-dialog').close());
 $('merge-form').addEventListener('submit', (event) => {
   event.preventDefault();
@@ -1435,9 +2559,24 @@ $('merge-form').addEventListener('submit', (event) => {
     const feedback = $('merge-feedback');
     const source = $('merge-source').value;
     const target = $('merge-target').value;
+    const shape = $('merge-form-version');
+    const targetVersion = shape.disabled ? undefined : shape.value.slice(2);
+    const targetForm = shape.disabled ? '' : ' · ' + [!$('merge-form-group').disabled &&
+      $('merge-form-group').selectedOptions[0]?.textContent, shape.selectedOptions[0]?.textContent].filter(Boolean).join(' / ');
     const cards = $('card-review').hidden ? {} : cardChanges();
     try {
-      await http(route(id, 'merge-characters'), { source, target, cards });
+      const path = route(id, 'merge-characters');
+      if ($('merge-same-name').checked) {
+        const {sources} = await http(path, {target, same_name: true});
+        if (!$('merge-dialog').open || !$('merge-same-name').checked || $('merge-target').value !== target) return;
+        if (!sources.length) throw new Error('未找到符合条件的同名叙述者。');
+        const chapters = sources.map(key => project.cards[key].scope).sort((a, b) => a - b);
+        if (!confirm('将第 ' + chapters.join('、') + ' 章的 ' + sources.length + ' 张角色卡并入「'
+          + characterLabel(project.cards[target]) + targetForm + '」？')) return;
+        await http(path, {target, target_version: targetVersion, cards, same_name: true, sources});
+      } else {
+        await http(path, {source, target, target_version: targetVersion, cards});
+      }
       $('merge-dialog').close();
       await openProject(id);
       notice('角色已合并。受影响的已出图场景可以重新绘制。');
@@ -1448,12 +2587,58 @@ $('merge-form').addEventListener('submit', (event) => {
   });
 });
 
+$('adjust-concurrency').addEventListener('click', (event) => {
+  if (locked || !project) return;
+  const {stage, limit} = event.currentTarget.dataset;
+  if (!stage) return;
+  const form = $('concurrency-form');
+  form.dataset.stage = stage;
+  const batchField = liveBatchFields[stage];
+  $('concurrency-title').textContent = '调整' + concurrencyTitles[stage] + '并发';
+  $('prompt-concurrency-fields').hidden = Boolean(batchField);
+  $('batch-concurrency-field').hidden = !batchField;
+  form.elements.batch_concurrency.disabled = !batchField;
+  setPromptConcurrency(form, project.settings);
+  if (batchField) {
+    form.elements.prompt_concurrency.disabled = true;
+    form.elements.batch_concurrency.value = limit || project.settings[batchField];
+  }
+  $('concurrency-feedback').hidden = true;
+  $('concurrency-dialog').showModal();
+});
+$('close-concurrency').addEventListener('click', () => $('concurrency-dialog').close());
+$('concurrency-form').addEventListener('submit', event => {
+  event.preventDefault();
+  const form = event.currentTarget;
+  action(async () => {
+    const id = project.id;
+    try {
+      const stage = form.dataset.stage;
+      const batchField = liveBatchFields[stage];
+      const settings = batchField ? {[batchField]: form.elements.batch_concurrency.valueAsNumber}
+        : readPromptConcurrency(form);
+      const info = await http(route(id, 'prompt-concurrency'), {stage, ...settings});
+      if (project?.id !== id || !runningStatuses.includes(project.status)) return;
+      Object.assign(project.settings, info.changes);
+      $('concurrency-dialog').close();
+      drawProgress(info);
+      notice('已更新本项目的' + concurrencyTitles[stage] + '并发设置。');
+    } catch (error) {
+      const feedback = $('concurrency-feedback');
+      feedback.textContent = error.message;
+      feedback.hidden = false;
+    }
+  });
+});
+
 $('edit-prompt-settings').addEventListener('click', () => {
   if (locked || !project?.can_edit_prompts) return;
   const form = $('prompt-settings-form');
   for (const key of promptSettingFields) form.elements.namedItem(key).value = project.settings[key] || '';
+  setSceneOutputFields(form, project.settings);
   setPromptConcurrency(form, project.settings);
   form.elements.replace_plot_clothing.checked = project.settings.replace_plot_clothing;
+  form.elements.allow_model_clothing_exclusion.checked = project.settings.allow_model_clothing_exclusion;
   resetPromptSkill(form, project.settings.prompt_skill);
   $('prompt-settings-feedback').textContent = '';
   $('prompt-dialog').showModal();
@@ -1466,8 +2651,9 @@ $('prompt-settings-form').addEventListener('submit', (event) => {
     const { id } = project;
     try {
       const settings = Object.fromEntries(promptSettingFields.map((key) => [key, form.elements.namedItem(key).value]));
-      Object.assign(settings, readPromptConcurrency(form));
+      Object.assign(settings, readPromptConcurrency(form), readSceneOutputFields(form));
       settings.replace_plot_clothing = form.elements.replace_plot_clothing.checked;
+      settings.allow_model_clothing_exclusion = form.elements.allow_model_clothing_exclusion.checked;
       if (form.elements.prompt_skill_file.files.length || form.elements.clear_prompt_skill.checked) {
         settings.prompt_skill = await readPromptSkill(form, project.settings.prompt_skill);
       }
@@ -1477,9 +2663,11 @@ $('prompt-settings-form').addEventListener('submit', (event) => {
         await openProject(id);
       } else {
         // Refresh settings and pending redraws while preserving unsaved card edits.
-        const updated = await http(route(id));
-        project.settings = updated.settings;
-        project.scenes = updated.scenes;
+        const updated = await http(reviewRoute(id, project.review_page?.page,
+          project.review_page?.filter, project.last_redraw?.export));
+        Object.assign(project, {settings: updated.settings, scenes: updated.scenes,
+          review_page: updated.review_page, review_stats: updated.review_stats});
+        if (updated.review_page) drawReviewPage();
       }
       notice('提示词设置已保存。');
     } catch (error) {
@@ -1489,9 +2677,30 @@ $('prompt-settings-form').addEventListener('submit', (event) => {
     }
   });
 });
-$('review-key').addEventListener('input', (event) => {
-  if (project) keys.set(project.id, event.target.value.trim());
-});
+for (const field of keyFields) {
+  field.addEventListener('input', () => {
+    if (project) rememberKey(project.id, field.value, field);
+  });
+}
+
+$('supplement-scenes').addEventListener('click', () => action(async () => {
+  const {id} = project;
+  const key = rememberKey(id, $('card-key').value);
+  const button = $('supplement-scenes');
+  const feedback = $('supplement-feedback');
+  button.disabled = true;
+  feedback.classList.remove('error');
+  feedback.textContent = '正在提交补提取任务…';
+  try {
+    await http(route(id, 'supplement'), {key, cards: cardChanges()});
+    await openProject(id);
+  } catch (error) {
+    feedback.textContent = error.message;
+    feedback.classList.add('error');
+  } finally {
+    button.disabled = false;
+  }
+}));
 
 $('card-form').addEventListener('submit', (event) => {
   event.preventDefault();
@@ -1506,8 +2715,7 @@ $('card-form').addEventListener('submit', (event) => {
       .map((editor) => editor.dataset.cardId);
     const feedback = $('card-feedback');
     const hasEdits = Object.keys(cards).length > 0 || redrawCards.length > 0;
-    const key = $(paused ? 'resume-key' : 'card-key').value.trim();
-    keys.set(id, key);
+    const key = rememberKey(id, $(paused ? 'resume-key' : 'card-key').value);
     const fields = $('card-fields');
     fields.disabled = true;
     feedback.classList.remove('error');
@@ -1541,14 +2749,17 @@ $('card-form').addEventListener('submit', (event) => {
 });
 
 function resumeSettings() {
+  const form = $('resume-form');
   const settings = {
     api_url: $('resume-url').value, api_model: $('resume-model').value, comfy_url: $('resume-comfy').value,
-    ...readPromptConcurrency($('resume-form')),
+    ...readPromptConcurrency(form),
+    ...readSceneOutputFields(form),
   };
   if (!$('resume-budget').hidden) {
-    Object.assign(settings, readContextWindow($('resume-form')));
+    Object.assign(settings, readContextWindow(form));
     settings.tokens_per_han_char = Number($('resume-tokens-per-han-char').value);
     settings.context_split_percent = Number($('resume-context-split-percent').value);
+    for (const name of analysisBatchFields) settings[name] = Number(form.elements[name].value);
   }
   return settings;
 }
@@ -1571,8 +2782,7 @@ $('resume-form').addEventListener('submit', (event) => {
         $('card-editors').querySelector('[data-redraw-card]:checked')) &&
         !confirm('放弃本次未保存的角色卡修改和重绘勾选，按已保存的内容继续任务吗？')) return;
     const { id } = project;
-    const key = $('resume-key').value.trim();
-    keys.set(id, key);
+    const key = rememberKey(id, $('resume-key').value);
     const buttons = [$('resume-job'), $('resume-without-cards')];
     for (const button of buttons) button.disabled = true;
     try {
@@ -1642,13 +2852,47 @@ candidatePreview.addEventListener('close', () => {
 });
 $('close-candidate-preview').addEventListener('click', () => candidatePreview.close());
 
-$('scene-filter').addEventListener('change', drawReview);
+function navigateReview(page, filter = project.review_page.filter) {
+  if (locked) {
+    $('scene-filter').value = project.review_page.filter;
+    reviewPageSize.value = project.review_page.page_size;
+    return;
+  }
+  return action(async () => {
+    try {
+      await loadReviewPage(page, filter);
+    } catch (error) {
+      $('scene-filter').value = project.review_page.filter;
+      reviewPageSize.value = project.review_page.page_size;
+      throw error;
+    }
+  });
+}
+
+$('scene-filter').addEventListener('change', event => navigateReview(1, event.target.value));
+reviewPageSize.addEventListener('change', async () => {
+  const size = reviewPageSize.value;
+  await navigateReview(1);
+  if (project?.review_page && Number(size) === project.review_page.page_size) {
+    localStorage.setItem('epub-illustrator-review-page-size', size);
+  }
+});
+for (const pager of reviewPagers) {
+  for (const button of pager.querySelectorAll('[data-page-step]')) {
+    button.addEventListener('click', () => navigateReview(project.review_page.page + Number(button.dataset.pageStep)));
+  }
+  pager.querySelector('form').addEventListener('submit', event => {
+    event.preventDefault();
+    navigateReview(event.target.elements.page.valueAsNumber);
+  });
+}
 const rerenderMarked = () => action(async () => {
   if (!marked.size) return;
   const field = $('rerender-count');
   if (!field.reportValidity()) return;
   const { id } = project;
-  await http(route(id, 'rerender'), { ids: [...marked], count: Number(field.value), key: $('review-key').value.trim() });
+  await http(route(id, 'rerender'), { ids: [...marked], count: Number(field.value),
+    score: $('rerender-score').checked, key: rememberKey(id, $('review-key').value) });
   marked.clear();
   await openProject(id);
 });

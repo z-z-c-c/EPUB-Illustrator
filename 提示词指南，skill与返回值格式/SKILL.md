@@ -1,6 +1,6 @@
 ---
 name: epub-illustrator-prompt-craft
-description: 为 EPUB Illustrator 的小说插图设计画面和提示词。适用于生成或调整场景正文、景别、光线、人物站位与互动，遵循项目现有的场景 ID、角色 ID 和衣柜规则。
+description: 为 EPUB Illustrator 的小说插图设计画面和提示词。适用于生成或调整场景正文、景别、光线、人物站位与互动，遵循当次请求的场景 ID、出镜 ID 和服装策略。
 ---
 
 # EPUB Illustrator 提示词工坊
@@ -27,32 +27,34 @@ description: 为 EPUB Illustrator 的小说插图设计画面和提示词。适�
 
 - `positive` 写共享画面，包括环境、景别、机位、光线、氛围，以及需要时的可见人数。单人的站位、动作、服装和道具放回所属角色。
 - `negative` 用简短的可见错误描述，按该幕挑选，例如肢体融合、道具重复、意外裁切或多余文字。保留这个非空字段，固定负向前后缀由应用添加。
-- `people` 的键使用应用提供的确切角色 ID。每个角色填写非空的 `position` 和 `action`，并填写普通道具数组 `props`。没有普通道具时用 `[]`。无人场景用 `"people": {}`。
-- `position` 写画面左、右或前后景，以及需要的朝向。`action` 写该角色自己的动作、视线或反应，涉及他人时用应用提供的 `Person 1`、`Person 2` 等编号指明对象。`props` 写角色持有或操作的普通道具。
-- 人物标签、固定外貌、当前衣柜搭配和固定前后缀由应用插入。为带 `wardrobe` 的角色撰写场景时，正文、动作与道具聚焦该幕发生的事，服装、配饰和发型交给衣柜。当该角色的 `generate_clothing` 为 `true` 时，普通服装填写到该角色的 `clothing` 数组，并使用请求给出的服装组 ID。画面里看不见衣服时填 `[]`。
+- `people` 的键使用 `cast` 中的确切出镜 ID。每个个体填写 `camera_view`、`head_view`、非空的 `position` 和 `action`，以及普通道具数组 `props`。没有普通道具时用 `[]`。无人场景用 `"people": {}`。
+- `camera_view` 和 `head_view` 分别写身体与头部相对镜头的角度，使用当次请求允许的取值。主体没有明确的身体朝向或没有头部时，相应字段用 `not applicable`。`position` 写画面左、右或前后景。`action` 写个体自己的动作、视线或反应，涉及其他个体时用请求中的 `Person N` 指明对象。
+- 人物标签、固定外貌、当前衣柜搭配和固定前后缀由应用插入。当 `generate_clothing` 为 `true` 时，把普通服装写进 `clothing` 数组，使用请求给出的服装组 ID。「仅用原文或指定穿戴」要求每件补写服装附上本幕的 `anchor` 和原文 `quote`，缺少依据时填 `[]`。「固定无服装」时按请求保留手持道具，应用负责拼入 `无服装`。
 - 当该角色的 `find_plot_items` 为 `true` 时，返回该角色的 `plot_items` 数组。没有合适的剧情道具时填 `[]`。重要道具的依据使用请求给出的段落 ID 和原文引句，道具描述只填写到该数组。
 - AI 选衣时，用 `outfits` 按角色 ID 返回一个可用套装 ID，或一组可用单品 ID。散装每组最多一件，遵守组间互斥和适用的必选组。程序已提供 `selected` 的角色沿用已选搭配。
+- 开启服装排除时，按最终镜头填写 `wardrobe_adjustments`。穿着但被裁切或遮住用 `out_of_frame`。实际没穿或无法确定分别用 `not_worn` 和 `uncertain`，并给出原因。无需调整的个体填 `{}`。
 
 ## 多人、动作与连续场景
 
 - 先明确谁在画面哪一侧、看向哪里、谁发起动作、对方如何回应。用「向 Person 2 伸手递出」「低头伸手接过 Person 1 递来的物件」这种主客体明确的描述。编号取自每幕输入。
+- `shared_card` 相同的出镜个体共用一张角色卡，可能是同一角色的不同形态。分别沿用每个条目的 `appearance_version` 和 `fixed_appearance`，不要把一个形态的特征用到另一个形态上。给每个个体独立的站位和动作，例如一只从门洞冲出，另一只绕到侧面。`subject_kind` 为 `group` 时，给整群填写一条站位和动作。`cast_count` 表示出镜条目数。只有全幕均为个体时，它也表示可见人数。
 - 普通道具只列入该瞬间主要持有者的 `props`。交接时，在双方的动作里交代谁递出、谁接过。剧情道具的描述放入 `plot_items`。手或人物的接触若是画面重点，就描述接触点及关键手势。远景保留大动作和轮廓即可。
 - 画面涉及强透视时，用实体交代前后关系，例如门框遮住中景的一侧、近处的桌角伸入画面。地平线、道路或栏杆可以帮助说明机位和视线方向。
 - 无人场景用地砖、门洞、天际线或灯光落点建立尺度。动势可由水纹、尘埃、纸张移动等可见痕迹表达。
-- 相邻场景优先延续已建立的地点、时间、光源方向和重要道具。在原文有变化的地方明确改变。衣柜、角色卡和人物标签仍由程序按每幕数据插入。
+- 相邻场景优先延续已建立的地点、时间、光源方向和重要道具，依据当前 `visual_context` 和原文处理变化。衣柜、角色卡和人物标签仍由程序按每幕数据插入。
 
 ## 项目提示词格式
 
 - **Danbooru 风格**用短的逗号分隔标签。标签难以说明交互时，在该角色的动作字段用简短的关系短语。
 - **高质量图文对齐**用自然语言描述全景与光线，并明确每个角色在做什么、作用于谁或什么。
-- **结构化摘要**可用 `Setting`、`Camera`、`Lighting`、`Mood` 标明共享正文的各行。每个人仍按角色 ID 返回同样的三个字段。
+- **结构化摘要**可用 `Setting`、`Camera`、`Lighting`、`Mood` 标明共享正文的各行。出镜个体仍按同一组字段填写。
 
 画风用线条、上色或纸面质感等可见语言描述。用户选定的画师词、质量词和模型前后缀由项目设置提供。
 
 ## 双人场景的字段短例
 
 - 共享 `positive` 可写 `medium two-shot, inn doorway after rain, gray courtyard, warm side lighting across the floorboards`。`negative` 可写 `fused hands, duplicate letter`。
-- 递信者的 `position` 可写 `left foreground, facing Person 2`，`action` 可写 `reaches toward Person 2 to hand it over`。接信者的 `position` 可写 `right midground, by the doorframe`，`action` 可写 `looks down and reaches out to receive it`。
+- 递信者的 `position` 可写 `left foreground`，`action` 可写 `reaches toward Person 2 to hand it over`。接信者的 `position` 可写 `right midground, by the doorframe`，`action` 可写 `looks down and reaches out to receive it`。侧拍时可给两人的 `camera_view` 和 `head_view` 填 `side view`。
 - 普通信件只写进该瞬间持有者的 `props`，例如 `["folded letter"]`。如果信件是当前事件的关键道具，按请求把信件和原文证据写进持有者的 `plot_items`。
 
 ## 交付自检

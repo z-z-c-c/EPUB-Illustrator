@@ -39,6 +39,19 @@ class ShadowTests(unittest.TestCase):
             app.fill_hq(self.folder)
             score.assert_called_once()
 
+    def test_rerender_can_skip_auto_scoring_and_still_allow_manual_scoring(self):
+        self.state.update(operation='rerender', rerender_ids=['s'], rerender_score=False)
+        self.scene['candidates'][0]['hq'] = .9
+        app.save(self.folder, self.state)
+        with patch.object(scoring_client, 'score', return_value=.6) as score:
+            app.review_hq(self.folder, app.read(self.folder), None)
+            score.assert_not_called()
+            self.release.assert_not_called()
+            self.unload.assert_not_called()
+            self.assertEqual(app.read(self.folder)['scenes'][0]['candidates'][0]['hq'], .9)
+            app.fill_hq(self.folder)
+            self.assertEqual(score.call_count, 2)
+
     def test_select_and_cache(self):
         with patch.object(scoring_client, 'score', side_effect=[0, .4, .8]) as call:
             app.review_hq(self.folder, self.state, None)

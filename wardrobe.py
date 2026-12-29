@@ -12,14 +12,17 @@ DEFAULT_GROUPS = (
      'description': '夹、绑或固定在发束上的小饰物，例如发卡、发夹、发绳、绑辫子的缎带。'},
     {'id': 'headwear', 'label': '头饰', 'conflicts': [],
      'description': '戴在头上、占用帽子位置的单品，例如帽子、头盔、王冠、花冠和戴在头上的花环。'},
-    {'id': 'top', 'label': '上装', 'conflicts': ['one_piece'], 'description': '独立的上半身衣服，例如衬衫、夹克、上衣。'},
-    {'id': 'bottom', 'label': '下装', 'conflicts': ['one_piece'], 'description': '独立的下半身衣服，例如裤子和半身裙。'},
+    {'id': 'top', 'label': '上装', 'conflicts': ['one_piece'],
+     'description': '独立外穿的上半身服装，例如衬衫、T 恤、夹克。文胸等贴身内衣应单独分组，可以与上装叠穿。'},
+    {'id': 'bottom', 'label': '下装', 'conflicts': ['one_piece'],
+     'description': '独立外穿的下半身服装，例如长裤、外穿短裤、半身裙。内裤、平角内裤等贴身衣物应单独分组，可以与下装叠穿。'},
     {'id': 'one_piece', 'label': '连身装', 'conflicts': ['top', 'bottom'],
      'description': '上身与下身连成一件的衣服，例如连衣裙、连体裤。'},
     {'id': 'socks', 'label': '袜子', 'conflicts': [], 'description': '袜类，例如短袜、长袜、丝袜、连裤袜。'},
     {'id': 'shoes', 'label': '鞋子', 'conflicts': [], 'description': '外穿鞋类，例如凉鞋、皮鞋、靴子。'},
 )
 DEFAULT_IDS = {group['id'] for group in DEFAULT_GROUPS}
+MAX_CAST_COPIES = 12
 CROWN = re.compile(r'花冠|王冠|皇冠|[头頭]冠|(?:戴在[头頭]上|[头頭]戴).*花[环環]'
                    r'|花[环環].*戴在[头頭]上|\b(?:(?:flower|floral)\s+crown|tiara|diadem)\b')
 HAIR_CLIP = re.compile(r'发夹|发卡|髮夾|髮卡|发绳|發繩|髮繩|发簪|髮簪|\b(?:hair\s+(?:clips?|ties)|hairpins?|barrettes?)\b')
@@ -31,6 +34,36 @@ def group_name_key(label):
 
 def groups(closet):
     return {row['id']: row for row in (*DEFAULT_GROUPS, *closet.get('groups', []))}
+
+
+def cast_slots(scene, cards=None):
+    # The planner owns form references and also uses cast slots to write prompts.
+    from planner import form_subject_kind, scene_version_id
+
+    cast = scene.get('cast', ())
+    slots = {key: key for key in cast}
+    reserved = set(slots)
+    counts = scene.get('cast_counts', {})
+    for key in cast:
+        count = counts.get(key, 1)
+        if count == 1:
+            continue
+        card = cards.get(key, {}) if cards is not None else {}
+        if form_subject_kind(card, scene_version_id(scene, key, key, card)) == 'group':
+            continue
+        groups = set()
+        for number in range(2, count + 1):
+            slot = f'{key} @{number}'
+            while slot in reserved:
+                slot += '@'
+            reserved.add(slot)
+            version = scene_version_id(scene, slot, key, card)
+            if form_subject_kind(card, version) == 'group':
+                if version in groups:
+                    continue
+                groups.add(version)
+            slots[slot] = key
+    return slots
 
 
 def empty_closet():
@@ -103,14 +136,19 @@ def clean(value, originals):
         descriptions.add(signature)
         ids.add(item_id)
         entry = {'id': item_id, 'group': group, 'prompt': prompt, 'source': 'user'}
-        original = originals_by_id.get(item_id)
+        original_id = item.get('original_id', item_id)
+        if not isinstance(original_id, str):
+            raise ValueError('原作服装引用无效。')
+        original = originals_by_id.get(original_id)
         if original and original['prompt'] == prompt and (
-            original['group'] == group or (
+            original_id != item_id or original['group'] == group or (
                 original.get('group_label') and
                 group_name_key(original['group_label']) == group_name_key(definitions[group]['label'])
             )
         ):
             entry.update(source='original', anchor=original['anchor'])
+            if original_id != item_id:
+                entry['original_id'] = original_id
         entries.append(entry)
     if 'require_each_group' in value and type(value['require_each_group']) is not bool:
         raise ValueError('强制选衣开关无效。')
@@ -123,6 +161,66 @@ def clean(value, originals):
         raise ValueError('「AI 选整套」至少需要一套服装。')
     return {'enabled': value['enabled'], 'mode': value['mode'], 'required_groups': sorted(set(required)),
             'groups': custom_groups, 'items': entries, 'outfits': outfits}
+
+
+def copy_preview(source, target, originals):
+    source, target = clean(source, originals), clean(target, originals)
+    remap_groups = {key: key for key in DEFAULT_IDS}
+    remap_groups.update({group['id']: 'custom-' + uuid.uuid4().hex for group in source['groups']})
+    group_labels = {group_name_key(group['label']) for group in groups(target).values()}
+    outfit_names = {group_name_key(outfit['name']) for outfit in target['outfits']}
+    renamed = []
+
+    def copy_name(name, used, kind):
+        result = name
+        suffix = 1
+        while group_name_key(result) in used:
+            result = f'{name}（副本）' if suffix == 1 else f'{name}（副本 {suffix}）'
+            suffix += 1
+        used.add(group_name_key(result))
+        if result != name:
+            renamed.append({'kind': kind, 'before': name, 'after': result})
+        return result
+
+    additions = [
+        {'id': remap_groups[group['id']], 'label': copy_name(group['label'], group_labels, '服装组'),
+         'conflicts': [remap_groups[key] for key in group['conflicts']]}
+        for group in source['groups']
+    ]
+    items = list(target['items'])
+    signatures = {item_signature(item): item['id'] for item in items}
+    remap_items = {}
+    reused = []
+    for item in source['items']:
+        copied = {**item, 'group': remap_groups[item['group']]}
+        signature = item_signature(copied)
+        if signature in signatures:
+            remap_items[item['id']] = signatures[signature]
+            reused.append(item['prompt'])
+            continue
+        copied['id'] = uuid.uuid4().hex
+        if item['source'] == 'original':
+            copied['original_id'] = item.get('original_id', item['id'])
+        items.append(copied)
+        remap_items[item['id']] = copied['id']
+        signatures[signature] = copied['id']
+
+    outfits = list(target['outfits'])
+    saved_outfits = {(group_name_key(row['name']), row['notes'], frozenset(row['item_ids'])) for row in outfits}
+    for row in source['outfits']:
+        ids = [remap_items[key] for key in row['item_ids']]
+        if (group_name_key(row['name']), row['notes'], frozenset(ids)) in saved_outfits:
+            continue
+        outfits.append({**row, 'id': uuid.uuid4().hex, 'name': copy_name(row['name'], outfit_names, '套装'), 'item_ids': ids})
+
+    result = {**target, 'groups': target['groups'] + additions, 'items': items, 'outfits': outfits}
+    if target == empty_closet():
+        result.update(enabled=source['enabled'], mode=source['mode'],
+                      required_groups=[remap_groups[key] for key in source['required_groups']])
+    return {'wardrobe': clean(result, originals), 'renamed': renamed, 'reused': reused,
+            'added': {'groups': len(additions), 'items': len(items) - len(target['items']),
+                      'outfits': len(outfits) - len(target['outfits'])},
+            'changed': result != target}
 
 
 def clean_outfits(value, items, definitions):
@@ -212,25 +310,73 @@ def plot_group(item, definitions):
     return group if item.get('group_override') else inferred_group(group, item.get('prompt', ''))
 
 
-def apply_plot_items(closet, items, plot, *, free_text=False, fill_required=False, replace_conflicts=True):
+def temporary_plot_groups(plot, definitions, mapped, occupied):
+    proposals = {}
+    pending, groups = set(), {}
+    for row in plot:
+        if (row['kind'] == 'worn' and row.get('enabled', True) and not mapped[row['id']]
+                and row.get('anchor') and row.get('quote') and not row.get('unverified')
+                and not row.get('group_override') and row.get('group_label', '').strip()):
+            label = group_name_key(row['group_label'])
+            proposals.setdefault(label, []).append(row)
+
+    for rows in proposals.values():
+        conflicts = []
+        for row in rows:
+            declared = row.get('group_conflicts')
+            if 'group_conflicts' not in row and occupied <= {'hairstyle', 'hair_accessory'} and not any(
+                    other['kind'] == 'worn' and other.get('enabled', True) and other not in rows for other in plot):
+                # Older scenes can infer no clothing conflict when only hair styling remains.
+                declared = []
+            if not isinstance(declared, list) or any(not isinstance(key, str) or key not in definitions for key in declared):
+                break
+            conflicts.append(set(declared))
+        if len(conflicts) != len(rows) or any(value != conflicts[0] for value in conflicts):
+            pending.update(row['id'] for row in rows)
+            continue
+        first = rows[0]
+        group = {'id': 'plot-' + first['id'], 'label': first['group_label'].strip(), 'conflicts': sorted(conflicts[0])}
+        for row in rows:
+            groups[row['id']] = group
+    return groups, pending
+
+
+def apply_plot_items(closet, items, plot, *, free_text=False, fill_required=False, replace_conflicts=True,
+                     hidden=(), blocked_required_groups=()):
     definitions = groups(closet)
-    mapped = {row['id']: plot_group(row, definitions) for row in plot if row['kind'] == 'worn'}
-    locked = [row for row in plot if row.get('enabled', True) and mapped.get(row['id'])]
+    mapped = {row['id']: plot_group(row, definitions) for row in plot if row['kind'] in {'worn', 'removed'}}
+    temporary, pending = {}, set()
+    if replace_conflicts and not free_text:
+        temporary, pending = temporary_plot_groups(plot, definitions, mapped, {item['group'] for item in items})
+        for item, group in temporary.items():
+            definitions[group['id']] = group
+            mapped[item] = group['id']
+    removed_groups = {mapped[row['id']] for row in plot if row['kind'] == 'removed'
+                      and row.get('enabled', True) and mapped.get(row['id']) and not free_text}
+    removed_items = [item for item in items if item['group'] in removed_groups]
+    items = [item for item in items if item['group'] not in removed_groups]
+    locked = [row for row in plot if row['kind'] == 'worn' and row.get('enabled', True) and mapped.get(row['id'])]
     locked_ids = {row['id'] for row in locked}
     worn, held, report = [], [], []
     for row in plot:
         group = mapped.get(row['id'], '')
         removed = []
+        visible = row.get('visible', True) and row['id'] not in hidden
         if not row.get('enabled', True):
             status = 'unverified' if row.get('unverified') else 'disabled'
+        elif row['kind'] == 'removed':
+            status = 'unmapped' if not group else 'ungrouped_clothing' if free_text else 'applied'
+            removed = [item['prompt'] for item in removed_items if item['group'] == group]
         elif row['kind'] == 'held':
-            held.append(row['prompt'])
+            if visible:
+                held.append(row['prompt'])
             status = 'applied'
         elif row['kind'] == 'independent':
-            worn.append(row['prompt'])
+            if visible:
+                worn.append(row['prompt'])
             status = 'applied'
         elif not group:
-            status = 'unmapped'
+            status = 'group_conflicts_unknown' if row['id'] in pending else 'unmapped'
         elif free_text:
             status = 'ungrouped_clothing'
         elif any(other['id'] != row['id'] and not compatible(group, {mapped[other['id']]}, definitions)
@@ -248,10 +394,14 @@ def apply_plot_items(closet, items, plot, *, free_text=False, fill_required=Fals
                     items.append({'id': row['id'], 'group': group, 'prompt': row['prompt'], 'source': 'plot'})
                 removed = different
                 status = 'applied'
-        report.append({**row, 'resolved_group': group, 'status': status, 'removed': removed})
+        result = {**row, 'resolved_group': group, 'status': status, 'removed': removed, 'visible': visible}
+        result.pop('temporary_group', None)
+        if row['id'] in temporary:
+            result['temporary_group'] = temporary[row['id']]
+        report.append(result)
 
     if replace_conflicts and fill_required and any(row['id'] in locked_ids and row['status'] == 'applied' for row in report):
-        required = set(normalize(closet)['required_groups'])
+        required = set(normalize(closet)['required_groups']).difference(removed_groups, blocked_required_groups)
         reserved = {item['group'] for item in items if item.get('source') == 'plot' or item['group'] in required}
         additions = []
         for item in available(closet):
@@ -329,12 +479,14 @@ def model_look(closet, selected, pieces, outfits):
     return {'mode': 'ai', 'items': items}
 
 
-def manual_looks(scene, cards, changes):
-    if not isinstance(changes, dict) or changes.keys() - set(scene['cast']):
+def manual_looks(scene, cards, changes, *, slot_cards=None):
+    slots = cast_slots(scene, cards)
+    if not isinstance(changes, dict) or changes.keys() - slots.keys():
         raise ValueError('搭配中包含未出场的角色。')
     looks = dict(scene.get('looks', {}))
     for key, requested in changes.items():
-        closet = cards[key].get('wardrobe', empty_closet())
+        card = cards[slots[key]] if slot_cards is None else slot_cards[key]
+        closet = card.get('wardrobe', empty_closet())
         if isinstance(requested, dict) and requested.keys() == {'outfit_id'}:
             outfit_id = requested['outfit_id']
             outfits = outfit_looks(closet) if closet['enabled'] else {}
@@ -386,6 +538,13 @@ def original_items(rows, anchor):
             if group is None:
                 group = 'custom-' + uuid.uuid5(uuid.NAMESPACE_OID, 'epub-illustrator:original-group:' + key).hex
                 item['group_label'] = label
+                conflicts = row.get('group_conflicts')
+                if isinstance(conflicts, list):
+                    labels = [' '.join(value.split()) for value in conflicts if isinstance(value, str)]
+                    targets = {group_name_key(value): value for value in labels
+                               if 0 < len(value) <= 32 and group_name_key(value) != key}
+                    if targets:
+                        item['group_conflicts'] = list(targets.values())
         group = inferred_group(group, item['prompt'])
         if (group in DEFAULT_IDS and group != 'hairstyle') or 'group_label' in item:
             items.append({**item, 'group': group})
@@ -394,7 +553,21 @@ def original_items(rows, anchor):
 
 def merge_originals(*lists):
     items = {}
+    conflicts_by_group = {}
     for rows in lists:
         for item in rows:
             items.setdefault(item_signature(item), item)
-    return list(items.values())
+            if item.get('group_conflicts'):
+                conflicts = conflicts_by_group.setdefault(item['group'], {})
+                for label in item['group_conflicts']:
+                    conflicts.setdefault(group_name_key(label), label)
+    result = []
+    # Keep group-level suggestions with the first item so deduplication and later item limits retain them.
+    for item in items.values():
+        conflicts = conflicts_by_group.pop(item['group'], None)
+        if conflicts or 'group_conflicts' in item:
+            item = {key: value for key, value in item.items() if key != 'group_conflicts'}
+            if conflicts:
+                item['group_conflicts'] = list(conflicts.values())
+        result.append(item)
+    return result

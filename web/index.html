@@ -33,7 +33,7 @@
           <details class="project-editor-section">
             <summary>诊断</summary>
             <label><input id="log-raw-scene-responses" type="checkbox"> 记录模型原始回复</label>
-            <p class="hint">默认记录角色称谓核对和场景提示词的失败摘要。开启后，本地日志还会保存这两个环节的每次原始回复和核对用的角色编号对照表，可能包含小说原文。</p>
+            <p class="hint">新项目默认开启。本地日志会保存小说分析、缺幕补提取、角色称谓核对、角色卡生成和场景提示词的原始回复，可能包含小说原文。关闭后只记录失败摘要。</p>
             <div class="card-actions">
               <button id="save-project-diagnostics" type="submit">保存诊断设置</button>
               <a id="scene-errors-log" class="button" hidden>下载失败摘要</a>
@@ -59,12 +59,7 @@
       <p id="project-editor-feedback" class="hint" role="status"></p>
     </form>
   </dialog>
-  <template id="prompt-fields">
-      <label>提示词格式<select name="prompt_format">
-        <option value="danbooru" selected>Danbooru 风格</option>
-        <option value="alignment">高质量图文对齐</option>
-        <option value="structured">结构化摘要</option>
-      </select></label>
+  <template id="prompt-request-fields">
       <div class="field-row">
         <label>撰写提示词并发<select name="prompt_concurrency_mode">
           <option value="auto" selected>自动</option>
@@ -72,7 +67,26 @@
         </select></label>
         <label hidden>并发数量<input name="prompt_concurrency" type="number" min="1" max="256" step="1" value="50" required disabled></label>
       </div>
+      <label class="plot-replacement"><input name="limit_scene_output" type="checkbox" checked> 限制撰写提示词的输出上限</label>
+      <div class="field-row">
+        <label>首轮输出基础开销（token）<input name="scene_output_base_tokens" type="number" min="0" step="1" value="4096" required></label>
+        <label>首轮输出每幕开销（token）<input name="scene_output_tokens_per_scene" type="number" min="1" step="1" value="4096" required></label>
+      </div>
+      <p class="hint">对于预扣费的服务商，设置上限有助于控制单次请求的预扣额度，降低并发请求占满可用余额而中断任务的风险。开启后，若响应达到输出上限而截断，程序会将上限翻倍并重试。</p>
+  </template>
+  <template id="prompt-fields">
+      <label>提示词格式<select name="prompt_format">
+        <option value="danbooru" selected>Danbooru 风格</option>
+        <option value="alignment">高质量图文对齐</option>
+        <option value="structured">结构化摘要</option>
+      </select></label>
+      <div class="option-with-hint" data-analysis-only>
+        <label class="plot-replacement"><input name="allow_appearance_versions" type="checkbox" checked aria-describedby="appearance-versions-help">允许角色拥有多种形态</label>
+        <p id="appearance-versions-help" class="hint">例如幼年、青年、人形态、龙形态。</p>
+      </div>
       <label class="plot-replacement"><input name="replace_plot_clothing" type="checkbox" checked> 自动用剧情道具替换冲突服装</label>
+      <label class="plot-replacement"><input name="allow_model_clothing_exclusion" type="checkbox" checked> 允许模型排除服装</label>
+      <p class="hint">实现省略不出镜服装与对不穿衣服情况的兼容</p>
       <details open>
         <summary>固定前后缀</summary>
         <div class="advanced">
@@ -102,8 +116,6 @@
     <p class="hint">默认使用 Waifu Scorer V3，双击 Start-Waifu.bat 启动本地服务。</p>
     <label class="plot-replacement"><input type="checkbox" name="unload_comfy">评分前释放 ComfyUI 模型和缓存</label>
     <label class="plot-replacement"><input type="checkbox" name="unload_scorer">整批评分后卸载评分模型</label>
-    <p class="hint">补评也会执行。ComfyUI 队列有任务时跳过释放。评分服务须支持 POST /unload。</p>
-    <p class="hint">评分会发送候选图原文件，可能含提示词等元数据。请填写本机或可信局域网的服务地址。</p>
     <div class="card-actions">
       <button type="button" class="test-scoring">测试连接</button>
       <span role="status" class="hint scoring-status"></span>
@@ -132,12 +144,34 @@
       <p id="prompt-settings-feedback" class="hint" role="status"></p>
     </form>
   </dialog>
+  <dialog id="concurrency-dialog" class="panel" aria-labelledby="concurrency-title">
+    <form id="concurrency-form" class="form-section">
+      <h2 id="concurrency-title">调整提示词并发</h2>
+      <div id="prompt-concurrency-fields" class="prompt-fields">
+        <label>并发模式<select name="prompt_concurrency_mode">
+          <option value="auto">自动（最高 32）</option>
+          <option value="manual">手动</option>
+        </select></label>
+        <label hidden>并发上限（1～256）<input name="prompt_concurrency" type="number" min="1" max="256" required disabled></label>
+      </div>
+      <label id="batch-concurrency-field" hidden>并发上限（1～256）<input name="batch_concurrency" type="number" min="1" max="256" step="1" required disabled></label>
+      <p class="hint">只影响本项目当前阶段后续发出的请求。已发出的请求会继续完成。</p>
+      <div class="card-actions">
+        <button type="submit" class="primary">应用</button>
+        <button type="button" id="close-concurrency">取消</button>
+      </div>
+      <p id="concurrency-feedback" class="hint danger-text" role="status" hidden></p>
+    </form>
+  </dialog>
   <dialog id="merge-dialog" class="panel" aria-labelledby="merge-dialog-title">
     <form id="merge-form" class="form-section">
       <h2 id="merge-dialog-title">合并角色</h2>
-      <label>要并入的角色<select id="merge-source" required></select></label>
+      <label class="plot-replacement"><input type="checkbox" id="merge-same-name"> 批量合并同名叙述者</label>
+      <label id="merge-source-field">要并入的角色<select id="merge-source" required></select></label>
       <label>要保留的角色<select id="merge-target" required></select></label>
-      <p class="hint">相关场景改用保留角色的外貌和衣柜。原称谓与外貌依据会并入，已生成图片可在全书插图页查看。</p>
+      <label id="merge-form-group-field" hidden>目标形态组<select id="merge-form-group" required disabled></select></label>
+      <label id="merge-form-version-field" hidden>目标形态<select id="merge-form-version" required disabled></select></label>
+      <p class="hint">新并入的出镜位使用所选形态和衣柜。同幕已有目标角色的出镜位会保留其原形态。历史候选图保留原提示词。</p>
       <div class="card-actions">
         <button type="submit" class="primary">确认合并</button>
         <button id="close-merge" type="button">取消</button>
@@ -188,13 +222,13 @@
             <label id="group-control" hidden>每几章<input name="group_size" type="number" min="1" max="200" value="3" required></label>
             <label><span id="target-label">全书插图张数</span><input name="target" type="number" min="1" max="1000" value="12" required></label>
           </div>
-          <div class="scene-skip-setting">
-            <label class="plot-replacement"><input name="allow_empty_scenes" type="checkbox" checked>允许 AI 留空场景</label>
-            <p class="hint">缺少合适画面时，允许 AI 少选几幕。未声明留空的缺额会自动补提取一次。</p>
+          <div class="option-with-hint">
+            <label class="plot-replacement"><input name="allow_empty_scenes" type="checkbox" checked aria-describedby="allow-empty-scenes-help">允许 AI 留空场景</label>
+            <p id="allow-empty-scenes-help" class="hint">缺少合适画面时，允许 AI 少选几幕。分析结束后，可手动补提取未声明留空的缺幕。</p>
           </div>
           <label>每幕生成几张候选<input name="candidate_count" type="number" min="1" max="20" value="1" required></label>
           <div id="initial-prompt-fields" class="prompt-fields"></div>
-          <label>选场景和画面要求<textarea name="preferences" rows="4" placeholder="请注明世界观、时代和技术水平，也可补充选幕和画面偏好。例如：前工业奇幻背景，旅馆用木框窗，城市用石板路，照明用油灯。"></textarea></label>
+          <label>选场景和画面要求<textarea name="preferences" rows="4" placeholder="分析小说，整理角色卡与撰写提示词的AI将参考这里的要求"></textarea></label>
           <label>提示词指南 <span class="muted">可选 · MD / TXT</span>
             <span class="file-row">
               <span class="button upload"><span data-file-action>选择文件</span><input id="guide" type="file" accept=".md,.txt,text/plain,text/markdown"></span>
@@ -205,36 +239,54 @@
         </div>
         <div class="panel form-section">
           <h2>模型连接</h2>
-          <label>文本 API 地址<input name="api_url" type="url" placeholder="https://api.openai.com/v1" required></label>
-          <div class="field-row">
-            <label>文本模型 ID<input name="api_model" type="text" placeholder="服务商提供的 model ID" required></label>
-            <label>API Key <span class="muted">按需填写</span><input id="initial-key" type="password" autocomplete="off" spellcheck="false"></label>
-          </div>
-          <div class="field-row context-budget">
-            <div class="context-size">
-              <label for="context-window">模型上下文上限</label>
-              <div class="context-controls">
-                <input id="context-window" name="context_amount" type="number" min="0.000001" step="any" value="1" required>
-                <select name="context_unit" aria-label="上下文上限单位" title="1 M = 1,000 K = 1,000,000 token">
-                  <option value="M">M</option>
-                  <option value="K">K</option>
-                </select>
-              </div>
+          <section class="model-settings-group" aria-labelledby="text-model-heading">
+            <h3 id="text-model-heading">文本模型</h3>
+            <label>文本 API 地址<input name="api_url" type="url" placeholder="https://api.openai.com/v1" required></label>
+            <div class="field-row">
+              <label>文本模型 ID<input name="api_model" type="text" placeholder="服务商提供的 model ID" required></label>
+              <label>API Key <span class="muted">按需填写</span><input id="initial-key" type="password" autocomplete="off" spellcheck="false"></label>
             </div>
-            <label>每个汉字估算 token 数<input name="tokens_per_han_char" type="number" min="0" step="any" value="2" required></label>
-            <label>分析分割阈值（%）<input name="context_split_percent" type="number" min="1" max="100" step="1" value="50" required></label>
-          </div>
-          <p class="hint">1 M = 1,000 K = 100 万 token。分析请求超过设定的上下文比例时分批，预算包含正文、段落编号和指令。</p>
-          <label>本地 ComfyUI 地址<input name="comfy_url" type="url" value="http://127.0.0.1:8188" required></label>
-          <div id="initial-scoring" class="form-section"></div>
-          <label>ComfyUI API 工作流
-            <span class="file-row">
-              <span class="button upload"><span data-file-action>选择文件</span><input id="workflow" type="file" accept=".json,application/json"></span>
-              <span id="workflow-label" class="hint" role="status">出图前请上传 API 格式 JSON</span>
-            </span>
-          </label>
-          <label class="plot-replacement" hidden><input type="checkbox" id="clear-workflow">移除已保存的工作流</label>
-          <p class="hint">文本 API 会读取正文和提示词指南。ComfyUI 在本地绘图。</p>
+            <div class="field-row context-budget">
+              <div class="context-size">
+                <label for="context-window">模型上下文上限</label>
+                <div class="context-controls">
+                  <input id="context-window" name="context_amount" type="number" min="0.000001" step="any" value="1" required>
+                  <select name="context_unit" aria-label="上下文上限单位" title="1 M = 1,000 K = 1,000,000 token">
+                    <option value="M">M</option>
+                    <option value="K">K</option>
+                  </select>
+                </div>
+              </div>
+              <label>每个汉字估算 token 数<input name="tokens_per_han_char" type="number" min="0" step="any" value="2" required></label>
+              <label>分析分割阈值（%）<input name="context_split_percent" type="number" min="1" max="100" step="1" value="50" required></label>
+              <label>每批分析幕数上限<input name="analysis_batch_scene_limit" type="number" min="1" step="1" value="100" required></label>
+            </div>
+            <p class="hint">1 M = 1,000 K = 100 万 token。分析按上下文预算和每批幕数上限分批。全书模式按正文长度估算各批幕数。</p>
+            <div class="field-row">
+              <label>核对角色称谓并发<input name="identity_concurrency" type="number" min="1" max="256" step="1" value="4" required></label>
+              <label>每批核对角色数<input name="identities_per_batch" type="number" min="1" step="1" value="20" required></label>
+            </div>
+            <div class="field-row">
+              <label>整理角色卡并发<input name="card_concurrency" type="number" min="1" max="256" step="1" value="4" required></label>
+              <label>每批角色卡数<input name="cards_per_batch" type="number" min="1" step="1" value="12" required></label>
+            </div>
+            <div id="initial-prompt-request-fields" class="prompt-fields"></div>
+          </section>
+          <section class="model-settings-group" aria-labelledby="image-model-heading">
+            <h3 id="image-model-heading">ComfyUI 绘图</h3>
+            <label>本地 ComfyUI 地址<input name="comfy_url" type="url" value="http://127.0.0.1:8188" required></label>
+            <label>ComfyUI API 工作流
+              <span class="file-row">
+                <span class="button upload"><span data-file-action>选择文件</span><input id="workflow" type="file" accept=".json,application/json"></span>
+                <span id="workflow-label" class="hint" role="status">出图前请上传 API 格式 JSON</span>
+              </span>
+            </label>
+            <label class="plot-replacement" hidden><input type="checkbox" id="clear-workflow">移除已保存的工作流</label>
+          </section>
+          <section class="model-settings-group" aria-labelledby="scoring-model-heading">
+            <h3 id="scoring-model-heading">美学评分</h3>
+            <div id="initial-scoring" class="form-section"></div>
+          </section>
           <button id="start-job" type="submit" class="primary">分析小说</button>
           <p id="start-feedback" class="hint start-feedback" role="status"></p>
         </div>
@@ -266,17 +318,17 @@
           </div>
           <label>每个汉字估算 token 数<input id="resume-tokens-per-han-char" type="number" min="0" step="any" value="2" required></label>
           <label>分析分割阈值（%）<input id="resume-context-split-percent" type="number" min="1" max="100" step="1" value="50" required></label>
+          <label>每批分析幕数上限<input name="analysis_batch_scene_limit" type="number" min="1" step="1" value="100" required></label>
+          <label>核对角色称谓并发<input name="identity_concurrency" type="number" min="1" max="256" step="1" value="4" required></label>
+          <label>每批核对角色数<input name="identities_per_batch" type="number" min="1" step="1" value="20" required></label>
+          <label>整理角色卡并发<input name="card_concurrency" type="number" min="1" max="256" step="1" value="4" required></label>
+          <label>每批角色卡数<input name="cards_per_batch" type="number" min="1" step="1" value="12" required></label>
         </div>
-        <div class="field-row">
-          <label>撰写提示词并发<select name="prompt_concurrency_mode">
-            <option value="auto" selected>自动</option>
-            <option value="manual">手动</option>
-          </select></label>
-          <label hidden>并发数量<input name="prompt_concurrency" type="number" min="1" max="256" step="1" value="50" required disabled></label>
-        </div>
+        <div id="resume-prompt-request-fields" class="prompt-fields"></div>
         <button id="resume-job" type="submit" class="primary">继续未完成的任务</button>
       </form>
       <div id="job-actions" class="job-actions" hidden>
+        <button id="adjust-concurrency" type="button" hidden>调整并发</button>
         <button id="pause-to-edit" type="button" hidden>暂停并修改角色卡</button>
         <button id="edit-paused-cards" type="button" hidden>修改角色卡</button>
         <button id="new-task" type="button" class="primary" hidden>开始新任务</button>
@@ -298,7 +350,9 @@
           <summary>查看留空与缺额明细</summary>
           <ul id="scene-plan-list" class="hint"></ul>
         </details>
+        <button type="button" id="supplement-scenes" hidden>补提取缺幕</button>
         <button type="button" id="empty-new-task" hidden>调整设置并开始新任务</button>
+        <p id="supplement-feedback" class="hint" role="status"></p>
       </div>
       <form id="card-form">
         <fieldset id="card-fields" aria-label="编辑角色卡">
@@ -339,12 +393,26 @@
       </section>
       <details id="cards-panel" class="panel cards-panel" hidden><summary>角色卡</summary><div id="cards"></div></details>
       <div class="toolbar panel">
-        <label>筛选 <select id="scene-filter"><option value="all">全部场景</option><option value="redrawn" hidden>本次重绘的场景</option><option value="selected">已选图片</option><option value="unselected">未选或失败</option><option value="skipped">已跳过</option></select></label>
+        <label>筛选 <select id="scene-filter"><option value="all">全部场景</option><option value="redrawn" hidden>本次重绘的场景</option><option value="selected">已选图片</option><option value="unselected">未选或失败</option><option value="skipped">已跳过</option><option value="plot_pending">剧情道具待确认</option></select></label>
         <label>每幕追加 <input id="rerender-count" type="number" min="1" max="20" value="1"></label>
+        <label class="plot-replacement" id="rerender-score-label"><input id="rerender-score" type="checkbox" checked> 重绘后自动评分</label>
         <label>文本 API Key <input id="review-key" type="password" autocomplete="off" spellcheck="false" placeholder="按需填写"></label>
         <button id="rerender" class="primary" type="button" disabled>重绘勾选场景</button>
       </div>
+      <template id="review-pager-template">
+        <button type="button" data-page-step="-1">上一页</button>
+        <form class="review-jump">
+          <label>第 <input name="page" type="number" min="1" required aria-label="场景页码"> 页</label>
+          <span data-page-total></span>
+          <button type="submit">跳转</button>
+        </form>
+        <button type="button" data-page-step="1">下一页</button>
+      </template>
+      <nav id="review-pager-top" class="review-pager" aria-label="审图分页">
+        <label>每页 <select id="review-page-size"><option value="10">10</option><option value="20" selected>20</option><option value="50">50</option><option value="100">100</option></select> 幕</label>
+      </nav>
       <div id="scenes" class="scenes"></div>
+      <nav id="review-pager-bottom" class="review-pager" aria-label="审图分页"></nav>
       <div class="toolbar panel review-footer">
         <button id="rerender-bottom" class="primary" type="button" disabled>重绘勾选场景</button>
         <a id="download-bottom" class="button primary" hidden>下载带图 EPUB</a>

@@ -1,11 +1,15 @@
 import copy
 import json
 import logging
+import math
 import random
 import re
 import uuid
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
+from http.client import HTTPException, IncompleteRead
+from itertools import islice
 from threading import Condition, Lock
 from time import monotonic
 from urllib.error import HTTPError, URLError
@@ -15,20 +19,53 @@ from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_ope
 
 JSON_INSTRUCTION = '\nOutput only a JSON object.'
 AUTO_PROMPT_START = 4
+AUTO_PROMPT_MAX = 32
+SCENE_OUTPUT_BASE_TOKENS = 4096
+SCENE_OUTPUT_TOKENS_PER_SCENE = 4096
 DEFAULT_MANUAL_PROMPT_CONCURRENCY = 50
 MAX_PROMPT_CONCURRENCY = 256
 SCENE_PROMPT_ATTEMPTS = 3
 IDENTITY_ATTEMPTS = 3
 SCENE_ERROR_LOG = 'text-api-errors.jsonl'
 SCENE_RESPONSE_LOG = 'text-api-responses.jsonl'
+DEFAULT_LOG_RAW_SCENE_RESPONSES = True
+
+
+def parallel_batches(items, submit, limit, *, stopped=lambda: False):
+    remaining = iter(items)
+    pending = set()
+    error = None
+    with ThreadPoolExecutor(max_workers=MAX_PROMPT_CONCURRENCY) as pool:
+        while True:
+            if error is None and not stopped():
+                available = max(0, limit() - len(pending))
+                pending.update(pool.submit(submit, item) for item in islice(remaining, available))
+            if not pending:
+                break
+            done, pending = wait(pending, timeout=0.25, return_when=FIRST_COMPLETED)
+            for future in done:
+                try:
+                    result = future.result()
+                except Exception as failure:
+                    if error is None:
+                        error = failure
+                else:
+                    yield result
+    if error is not None:
+        raise error
 
 
 class ProviderError(RuntimeError):
-    def __init__(self, detail, status=0, *, headers=None, codes=()):
+    def __init__(self, detail, status=0, *, headers=None, codes=(), pending_reservations=False,
+                 response_body=None, response_truncated=False, transport_error=None):
         super().__init__(detail)
         self.status = status
         self.headers = headers or {}
         self.codes = codes
+        self.pending_reservations = pending_reservations
+        self.response_body = response_body
+        self.response_truncated = response_truncated
+        self.transport_error = transport_error
 
 
 class ScenePromptError(ProviderError):
@@ -55,8 +92,18 @@ def _json_messages(system, payload):
             {'role': 'user', 'content': json.dumps(payload, ensure_ascii=False)}]
 
 
+def _completion_content(response):
+    choices = response.get('choices') if isinstance(response, dict) else None
+    first = choices[0] if isinstance(choices, list) and choices else None
+    message = first.get('message') if isinstance(first, dict) else None
+    return message.get('content') if isinstance(message, dict) else None
+
+
 def _completion_json(response):
-    message = response['choices'][0]['message']['content'].strip()
+    content = _completion_content(response)
+    if not isinstance(content, str):
+        raise ValueError('choices[0].message.content must be a JSON string')
+    message = content.strip()
     message = re.sub(r'^```(?:json)?\s*|\s*```$', '', message, flags=re.IGNORECASE)
     return json.loads(message)
 
@@ -72,6 +119,49 @@ def base_url(url, local=False):
     return parsed.geturl()
 
 
+def _billing_error(raw):
+    """Read structured fields before shortening the error for display."""
+    try:
+        body = json.loads(raw)
+    except ValueError:
+        return (), False
+    if not isinstance(body, dict):
+        return (), False
+    fields = [body]
+    if isinstance(body.get('error'), dict):
+        fields.append(body['error'])
+    codes = tuple(value for item in fields for field in ('code', 'type')
+                  if isinstance(value := item.get(field), str))
+    pending = any(item.get(field) == 'pending_reservations'
+                  for item in fields for field in ('reason', 'balanceReason'))
+    details = {**body, **fields[-1]}
+
+    def amount(camel, snake):
+        value = details.get(camel, details.get(snake))
+        if isinstance(value, bool):
+            return None
+        try:
+            number = float(value)
+        except (TypeError, ValueError, OverflowError):
+            return None
+        return number if math.isfinite(number) else None
+
+    required = amount('requiredBalance', 'required_balance')
+    before = amount('balanceBeforePendingReservations', 'balance_before_pending_reservations')
+    held = amount('pendingReservationsBalance', 'pending_reservations_balance')
+    available = amount('availableBalance', 'available_balance')
+    # Some providers use "base_request" even when pending holds explain the entire shortfall.
+    if held is not None and held <= 0:
+        return codes, False
+    if required is not None:
+        if required <= 0 or (before is not None and before < required):
+            return codes, False
+        if held is not None and available is not None:
+            covered = available < required <= available + held
+            return codes, covered and (pending or 'insufficient_balance' in codes)
+    return codes, pending
+
+
 def request(url, data=None, key='', binary=False, local=False, timeout=120, *, on_headers=None):
     headers = {'Accept': 'image/*' if binary else 'application/json'}
     if data is not None:
@@ -80,26 +170,32 @@ def request(url, data=None, key='', binary=False, local=False, timeout=120, *, o
     if key:
         headers['Authorization'] = f'Bearer {key}'
     opener = build_opener(ProxyHandler({}), NoRedirect()) if local else build_opener(NoRedirect())
+    status = 0
     try:
         with opener.open(Request(url, data, headers), timeout=timeout) as response:
+            status = response.status
             if on_headers is not None:
                 on_headers(response.headers)
             raw = response.read(32 * 1024 * 1024 + 1)
     except HTTPError as error:
-        raw_error = error.read(8192).decode('utf-8', errors='replace')
+        truncated = False
+        try:
+            error_bytes = error.read(8193)
+        except IncompleteRead as partial:
+            error_bytes, truncated = partial.partial, True
+        raw_error = error_bytes[:8192].decode('utf-8', errors='replace')
         if key:
             raw_error = raw_error.replace(key, '[API Key]')
-        codes = ()
-        if error.code == 429:
-            try:
-                detail = json.loads(raw_error).get('error') or {}
-                codes = tuple(code for name in ('code', 'type') if isinstance(code := detail.get(name), str))
-            except (ValueError, AttributeError):
-                pass
+        codes, pending = _billing_error(raw_error) if error.code in (402, 429) else ((), False)
         raise ProviderError(f'HTTP {error.code} {raw_error[:900]}', error.code,
-                            headers=error.headers, codes=codes) from None
-    except (URLError, TimeoutError, OSError) as error:
-        raise ProviderError(f'服务连接失败（{error}）') from None
+                            headers=error.headers, codes=codes, pending_reservations=pending,
+                            response_body=raw_error, response_truncated=truncated or len(error_bytes) > 8192) from None
+    except IncompleteRead as error:
+        raise ProviderError(f'服务响应未传完整（{error}）', status,
+                            response_body=None if binary else error.partial.decode('utf-8', errors='replace'),
+                            response_truncated=True, transport_error=type(error).__name__) from None
+    except (URLError, TimeoutError, OSError, HTTPException) as error:
+        raise ProviderError(f'服务连接失败（{error}）', transport_error=type(error).__name__) from None
     if len(raw) > 32 * 1024 * 1024:
         raise ProviderError('服务响应超过 32 MB。')
     if binary:
@@ -107,7 +203,8 @@ def request(url, data=None, key='', binary=False, local=False, timeout=120, *, o
     try:
         return json.loads(raw)
     except ValueError:
-        raise ProviderError('服务返回了非 JSON 响应。') from None
+        raise ProviderError('服务返回了非 JSON 响应。', status,
+                            response_body=raw.decode('utf-8', errors='replace')) from None
 
 
 def _reset_wait(headers):
@@ -158,6 +255,8 @@ class _SceneRequestLimit:
         self.condition = Condition()
         self.active = self.epoch = self.successes = 0
         self.blocked_until = 0
+        self.reserved_until = 0
+        self.grow_after = 0
         self.stopped = None
 
     def acquire(self):
@@ -175,12 +274,29 @@ class _SceneRequestLimit:
     def release(self, epoch, success):
         with self.condition:
             self.active -= 1
-            if success and self.epoch == epoch and self.width < self.maximum:
+            if (success and self.epoch == epoch and self.width < self.maximum
+                    and monotonic() >= max(self.grow_after, self.blocked_until)):
                 self.successes += 1
                 if self.successes >= max(2, self.width):
                     increase = self.width if self.slow_start else 1
                     self.width = min(self.maximum, self.width + increase)
                     self.successes = 0
+                    if self.grow_after:
+                        self.grow_after = monotonic() + 30
+            self.condition.notify_all()
+
+    def reconfigure(self, settings):
+        auto = prompt_concurrency_mode(settings) == 'auto'
+        maximum = AUTO_PROMPT_MAX if auto else settings['prompt_concurrency']
+        with self.condition:
+            # Do not bypass an earlier rate limit or cancel requests already in flight.
+            cooling = monotonic() < max(self.blocked_until, self.grow_after)
+            self.maximum = maximum
+            self.width = min(self.width, maximum) if cooling or auto else maximum
+            self.slow_start = auto and not cooling
+            if not cooling:
+                self.grow_after = 0
+            self.successes = 0
             self.condition.notify_all()
 
     def parallelism(self):
@@ -193,12 +309,19 @@ class _SceneRequestLimit:
             with self.condition:
                 self.blocked_until = max(self.blocked_until, monotonic() + delay)
 
-    def waiting(self):
+    def wait_message(self):
         with self.condition:
-            return self.stopped is None and monotonic() < self.blocked_until
+            now = monotonic()
+            if self.stopped is not None or now >= self.blocked_until:
+                return ''
+            if now < self.reserved_until:
+                return '文本 API 余额被临时预占，等待结算后自动重试'
+            return '文本 API 限流，等待后自动继续'
 
     def send(self, url, data, key, **options):
-        for retry in range(3):
+        reservation_delays = (2, 4, 8, 16, 30, 30)
+        reservations = rate_limits = 0
+        while True:
             epoch = self.acquire()
             success = False
             try:
@@ -206,19 +329,37 @@ class _SceneRequestLimit:
                 success = True
                 return response
             except ProviderError as error:
-                if error.status != 429:
+                if error.status not in (402, 429):
                     raise
                 with self.condition:
-                    if retry == 2 or self.PERMANENT_CODES.intersection(error.codes):
-                        self.stopped = error
-                        raise
+                    permanent = self.PERMANENT_CODES.intersection(error.codes)
+                    if error.status == 402:
+                        if not error.pending_reservations or permanent - {'insufficient_balance'}:
+                            self.stopped = error
+                            raise
+                        if reservations >= len(reservation_delays):
+                            self.stopped = ProviderError(
+                                '文本 API 余额仍被预占，已重试 6 次。请等待结算后继续未完成的任务。', 402)
+                            raise self.stopped from None
+                        backoff = reservation_delays[reservations]
+                        reservations += 1
+                    else:
+                        if rate_limits >= 2 or permanent:
+                            self.stopped = error
+                            raise
+                        backoff = 2 ** rate_limits
+                        rate_limits += 1
                     if self.epoch == epoch:
                         self.width = max(1, self.width // 2)
                         self.slow_start = False
                         self.successes = 0
                         self.epoch += 1
-                    delay = max(_retry_after(error.headers), _reset_wait(error.headers), 2 ** retry)
-                    self.blocked_until = max(self.blocked_until, monotonic() + delay + random.uniform(0, 0.25))
+                    delay = max(_retry_after(error.headers), _reset_wait(error.headers), backoff)
+                    until = monotonic() + delay + random.uniform(0, 0.25)
+                    self.blocked_until = max(self.blocked_until, until)
+                    self.grow_after = max(self.grow_after, self.blocked_until + 60)
+                    if error.status == 402:
+                        self.reserved_until = max(self.reserved_until, until)
             finally:
                 self.release(epoch, success)
 
@@ -231,15 +372,20 @@ class TextAPI:
         self.model = settings['api_model']
         self.key = key
         self.json_mode = True
+        self.token_field = 'max_tokens'
         self.check_cancel = check_cancel
         self.scene_log_dir = scene_log_dir
+        self.limit_scene_output = settings.get('limit_scene_output', True)
+        self.scene_output_base_tokens = settings.get('scene_output_base_tokens', SCENE_OUTPUT_BASE_TOKENS)
+        self.scene_output_tokens_per_scene = settings.get('scene_output_tokens_per_scene', SCENE_OUTPUT_TOKENS_PER_SCENE)
         auto = prompt_concurrency_mode(settings) == 'auto'
-        maximum = MAX_PROMPT_CONCURRENCY if auto else settings.get('prompt_concurrency', DEFAULT_MANUAL_PROMPT_CONCURRENCY)
+        maximum = AUTO_PROMPT_MAX if auto else settings.get('prompt_concurrency', DEFAULT_MANUAL_PROMPT_CONCURRENCY)
         self.scene_limit = _SceneRequestLimit(maximum, check_cancel, auto=auto)
         self.log_lock = Lock()
-        self.log_raw_scene_responses = settings.get('log_raw_scene_responses', False)
+        self.log_raw_scene_responses = settings.get('log_raw_scene_responses', DEFAULT_LOG_RAW_SCENE_RESPONSES)
 
-    def record_response(self, batch, attempt, response, parsed, json_mode, error=None, *, accepted=None):
+    def record_response(self, batch, attempt, response, parsed, json_mode, error=None, *, accepted=None,
+                        failure_stage=None, elapsed_ms=None):
         if batch is None or (error is None and not self.log_raw_scene_responses):
             return
         envelope = response if isinstance(response, dict) else {}
@@ -256,13 +402,22 @@ class TextAPI:
             'response_id': envelope.get('id'),
             'finish_reason': choice.get('finish_reason'),
             'json_mode': json_mode,
+            'elapsed_ms': elapsed_ms,
+            'prompt_tokens': usage.get('prompt_tokens') if isinstance(usage, dict) else None,
             'completion_tokens': usage.get('completion_tokens') if isinstance(usage, dict) else None,
-            'outcome': 'success' if error is None else 'invalid_response',
+            'outcome': ('success' if error is None else
+                        'request_failed' if failure_stage == 'request' else 'invalid_response'),
         }
         if error is not None:
-            record.update(error_type=type(error).__name__, error=str(error))
+            record.update(error_type=type(error).__name__, error=str(error), failure_stage=failure_stage)
+            if failure_stage == 'request' and isinstance(error, ProviderError):
+                record.update(http_status=error.status or None, transport_error=error.transport_error,
+                              response_truncated=error.response_truncated)
             if not isinstance(content, str):
                 record['content_type'] = type(content).__name__
+        if batch['stage'] in {'novel_analysis', 'scene_supplement'} and isinstance(parsed, dict):
+            record['returned_fields'] = {key: type(parsed[key]).__name__ if key in parsed else 'missing'
+                                         for key in ('scenes', 'observations')}
         prompts = parsed.get('prompts') if isinstance(parsed, dict) else None
         if 'scene_ids' in batch and isinstance(prompts, dict):
             record['returned_scene_ids'] = list(prompts)
@@ -276,10 +431,24 @@ class TextAPI:
             self.append_log(SCENE_ERROR_LOG, record)
         if self.log_raw_scene_responses:
             if identity_map is not None:
-                record['identity_map'] = identity_map
-            if isinstance(content, str) and self.key:
-                content = content.replace(self.key, '[API Key]')
-            self.append_log(SCENE_RESPONSE_LOG, {**record, 'content': content if isinstance(content, str) else None})
+                record['identity_map'] = self.redact_response(identity_map)
+            record['content'] = self.redact_response(content)
+            if content is None and response is not None:
+                record['response_envelope'] = self.redact_response(response)
+            if failure_stage == 'request' and isinstance(error, ProviderError) and error.response_body is not None:
+                record['response_body'] = self.redact_response(error.response_body)
+            self.append_log(SCENE_RESPONSE_LOG, record)
+
+    def redact_response(self, value):
+        if not self.key:
+            return value
+        if isinstance(value, str):
+            return value.replace(self.key, '[API Key]')
+        if isinstance(value, list):
+            return [self.redact_response(item) for item in value]
+        if isinstance(value, dict):
+            return {self.redact_response(key): self.redact_response(item) for key, item in value.items()}
+        return value
 
     def append_log(self, filename, record):
         path = self.scene_log_dir / filename
@@ -289,7 +458,7 @@ class TextAPI:
         except OSError:
             logging.getLogger(__name__).warning('无法写入文本模型诊断日志 %s', path)
 
-    def _complete(self, messages, timeout, *, scene_prompt=False):
+    def _complete(self, messages, timeout, *, scene_prompt=False, token_limit=None):
         if self.check_cancel is not None:
             self.check_cancel()
         body = {'model': self.model, 'messages': messages}
@@ -297,18 +466,31 @@ class TextAPI:
         if json_mode:
             body['response_format'] = {'type': 'json_object'}
         send = self.scene_limit.send if scene_prompt else request
-        try:
-            return send(self.url, body, self.key, local=self.local, timeout=timeout), json_mode
-        except ProviderError as error:
-            if not (json_mode and error.status in {400, 422} and 'response_format' in str(error).lower()):
-                raise
-            self.json_mode = False
-            del body['response_format']
-            return send(self.url, body, self.key, local=self.local, timeout=timeout), False
+        if scene_prompt and self.limit_scene_output:
+            if token_limit is None:
+                token_limit = self.scene_output_base_tokens + self.scene_output_tokens_per_scene
+            body[self.token_field] = token_limit
+        while True:
+            try:
+                return send(self.url, body, self.key, local=self.local, timeout=timeout), json_mode
+            except ProviderError as error:
+                if error.status not in {400, 422}:
+                    raise
+                detail = str(error).lower()
+                if 'max_tokens' in body and 'max_tokens' in detail and 'max_completion_tokens' in detail:
+                    self.token_field = 'max_completion_tokens'
+                    body = {**body, 'max_completion_tokens': body['max_tokens']}
+                    del body['max_tokens']
+                elif json_mode and 'response_format' in detail:
+                    self.json_mode = json_mode = False
+                    body = {k: v for k, v in body.items() if k != 'response_format'}
+                else:
+                    raise
 
-    def ask(self, system, payload, validator, *, timeout=120, identity_batch=None):
+    def ask(self, system, payload, validator, *, timeout=120, identity_batch=None, diagnostic=None):
         messages = _json_messages(system, payload)
         attempts = IDENTITY_ATTEMPTS if identity_batch is not None else 2
+        analysis = diagnostic is not None and diagnostic.get('stage') in {'novel_analysis', 'scene_supplement'}
         batch = None
         if self.scene_log_dir is not None and identity_batch is not None:
             batch = {'stage': 'identity_audit', 'batch_id': uuid.uuid4().hex, 'batch_number': identity_batch,
@@ -319,40 +501,82 @@ class TextAPI:
                     for field in ('sources', 'named_targets') for code, entry in payload[field].items()}
         elif self.scene_log_dir is not None and 'scenes' in payload:
             batch = {'stage': 'scene_prompts', 'batch_id': uuid.uuid4().hex, 'scene_ids': list(payload['scenes'])}
+        elif self.scene_log_dir is not None and diagnostic is not None:
+            batch = {**diagnostic, 'batch_id': uuid.uuid4().hex}
+        if batch is not None:
+            batch['payload_bytes'] = len(messages[1]['content'].encode('utf-8'))
         for attempt in range(1, attempts + 1):
-            response, json_mode = self._complete(messages, timeout)
+            started = monotonic()
+            try:
+                response, json_mode = self._complete(messages, timeout)
+            except ProviderError as error:
+                self.record_response(batch, attempt, None, None, self.json_mode, error, failure_stage='request',
+                                     elapsed_ms=round((monotonic() - started) * 1000))
+                raise
             parsed = None
+            failure_stage = 'completion_json'
             try:
                 parsed = _completion_json(response)
+                failure_stage = 'validation'
                 result = validator(parsed)
             except (ValueError, KeyError, TypeError, AttributeError, IndexError) as error:
-                self.record_response(batch, attempt, response, parsed, json_mode, error)
+                self.record_response(batch, attempt, response, parsed, json_mode, error, failure_stage=failure_stage,
+                                     elapsed_ms=round((monotonic() - started) * 1000))
                 if attempt == attempts:
                     context = f'角色称谓核对第 {identity_batch} 批，' if identity_batch is not None else ''
                     raise ProviderError(f'{context}文本模型未按要求返回内容（{error}）') from None
-                messages[2:] = [{'role': 'user', 'content':
-                                 f'Return the complete valid JSON object. Fix these errors from the last attempt: {error}'}]
+                retry = f'Return the complete valid JSON object. Fix these errors from the last attempt: {error}'
+                history = []
+                if analysis:
+                    previous = _completion_content(response)
+                    if isinstance(previous, str) and previous.strip():
+                        history.append({'role': 'assistant', 'content': previous})
+                    retry += ('\nKeep valid observations. Recheck the entire supplied text and retain valid scenes '
+                              'within each group_target. If over quota, reselect across the full batch. '
+                              'Check required fields, skip counts and JSON punctuation. Use cast: [] for empty frames. '
+                              'Return the entire corrected batch, including unchanged entries.')
+                    total = diagnostic.get('scene_target')
+                    if total is not None:
+                        retry += (f' This batch requires {total} NEW scenes in total. Never return more than '
+                                  f'{total} scenes. Count each distinct scene_group only once.')
+                messages = [*messages[:2], *history, {'role': 'user', 'content': retry}]
             else:
-                self.record_response(batch, attempt, response, parsed, json_mode)
+                self.record_response(batch, attempt, response, parsed, json_mode,
+                                     elapsed_ms=round((monotonic() - started) * 1000))
                 return result
 
     def ask_scene_prompts(self, system, payload, validate_scene, *, timeout=120):
         batch_id = uuid.uuid4().hex
         pending = payload['scenes']
+        truncations = 0
         results = {}
         errors = []
         for attempt in range(1, SCENE_PROMPT_ATTEMPTS + 1):
+            token_limit = None
+            if self.limit_scene_output:
+                first_limit = self.scene_output_base_tokens + len(pending) * self.scene_output_tokens_per_scene
+                token_limit = first_limit * 2 ** truncations
             current = {**payload, 'scenes': pending}
             if errors:
                 current['retry_errors'] = errors
+            batch = ({'stage': 'scene_prompts', 'batch_id': batch_id, 'scene_ids': list(pending),
+                      'requested_output_tokens': token_limit}
+                     if self.scene_log_dir is not None else None)
+            started = monotonic()
             try:
-                response, json_mode = self._complete(_json_messages(system, current), timeout, scene_prompt=True)
+                response, json_mode = self._complete(_json_messages(system, current), timeout,
+                                                     scene_prompt=True, token_limit=token_limit)
             except ProviderError as error:
+                self.record_response(batch, attempt, None, None, self.json_mode, error, failure_stage='request',
+                                     elapsed_ms=round((monotonic() - started) * 1000))
                 raise ScenePromptError(str(error), results, pending, request_failed=True) from None
             parsed = None
             accepted = {}
             errors = []
             try:
+                if response['choices'][0].get('finish_reason') == 'length':
+                    truncations += 1
+                    raise ValueError('Output truncated. Return concise complete JSON for the requested scenes.')
                 parsed = _completion_json(response)
                 prompts = parsed.get('prompts') if isinstance(parsed, dict) else None
                 if not isinstance(prompts, dict):
@@ -369,9 +593,9 @@ class TextAPI:
                     except (ValueError, KeyError, TypeError, AttributeError, IndexError) as error:
                         errors.append(str(error))
             failure = ValueError('\n'.join(errors)) if errors else None
-            if self.scene_log_dir is not None:
-                batch = {'stage': 'scene_prompts', 'batch_id': batch_id, 'scene_ids': list(pending)}
-                self.record_response(batch, attempt, response, parsed, json_mode, failure, accepted=accepted)
+            self.record_response(batch, attempt, response, parsed, json_mode, failure, accepted=accepted,
+                                 failure_stage='validation' if parsed is not None else 'completion_json',
+                                 elapsed_ms=round((monotonic() - started) * 1000))
             results.update(accepted)
             if failure is None:
                 return {scene_id: results[scene_id] for scene_id in payload['scenes']}
@@ -442,7 +666,8 @@ class ComfyAPI:
                 inputs = node.get('inputs', {})
                 if (node.get('class_type') in {'EmptyFlux2LatentImage', 'EmptySD3LatentImage', 'EmptyLatentImage'}
                         and all(type(inputs.get(k)) is int for k in ('width', 'height'))):
-                    inputs.update(width=768, height=1152)
+                    width, height = candidate.get('preview_size', (768, 1152))
+                    inputs.update(width=width, height=height)
             # PreviewImage writes to ComfyUI's temporary directory only.
             images = workflow[self.save]['inputs']['images']
             workflow[self.save] = {'class_type': 'PreviewImage', 'inputs': {'images': images}}
