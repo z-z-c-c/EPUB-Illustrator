@@ -289,3 +289,56 @@ summary { cursor: pointer; font-weight: 650; }
 #initial-scoring, #project-scoring, #scoring-form { padding: 0; min-width: 0; }
 #initial-scoring, #project-scoring { gap: 9px; }
 .scoring-status, #hq-status { overflow-wrap: anywhere; }
+
+/* Character form tree */
+.tree-editor, .tree-content, .tree-area, .tree-list, .tree-source { min-width: 0; }
+.tree-editor > .error:empty { display: none; }
+.tree-identity { display: grid; grid-template-columns: 1fr minmax(160px, 34%); gap: 16px; align-items: center; }
+.tree-tools { padding-top: 12px; border-top: 1px solid var(--border); }
+.tree-tools strong, .tree-head h3 { margin-right: auto; }
+.tree-tools .hint { flex-basis: 100%; }
+.tree-area { display: grid; grid-template-columns: minmax(185px, 23%) minmax(0, 1fr); gap: 20px; }
+.tree-list { background: #f3f4ec; align-self: start; padding: 6px; border-radius: 10px; max-height: 70vh; overflow: auto; }
+.tree-list .tree-node { display: flex; align-items: center; width: 100%; gap: 7px; background: transparent; border: 1px solid transparent; color: var(--ink); text-align: left; padding: 9px 6px 9px calc(7px + 12px * var(--depth)); }
+.tree-node::before { content: ""; width: 9px; height: 9px; border-radius: 50%; background: hsl(var(--tone) 45% 38%); flex: none; }
+.tree-node small { margin-left: auto; color: var(--muted); white-space: nowrap; }
+.tree-list .tree-node:hover { background: var(--wash); }
+.tree-list .tree-node[aria-current] { background: var(--surface); border-color: #85a393; color: var(--green); box-shadow: 0 1px 3px #17282211; }
+.tree-content { display: grid; gap: 10px; align-content: start; }
+.tree-content .eyebrow { margin: 0; }
+.tree-content .form-group-identity { display: grid; grid-template-columns: 1fr 1fr 2fr; gap: 10px; }
+.tree-content .form-group-identity > * { min-width: 0; }
+.tree-property { display: grid; grid-template-columns: 2.5em minmax(110px, 1fr) auto minmax(105px, 21%); gap: 9px; align-items: center; }
+#card-review .tree-property textarea { margin: 0; padding: 7px 9px; resize: vertical; line-height: 1.5; min-height: 38px; field-sizing: content; }
+.tree-property textarea:disabled { background: #f2f1ec; }
+.tree-field-label { color: var(--muted); font-size: 14px; }
+.tree-property-tools { display: flex; align-items: center; gap: 4px; flex-wrap: wrap; }
+.tree-property-tools button, .tree-property-tools select, .tree-head button { padding: 6px 8px; font-size: 13px; }
+.tree-head button:last-child { color: #953c2b; }
+.tree-source { position: relative; justify-self: start; max-width: 100%; }
+.tree-source button { display: block; max-width: 100%; font-size: 12px; font-weight: 600; padding: 5px 8px; text-align: left; color: hsl(var(--tone) 48% 26%); background: hsl(var(--tone) 40% 94%); border: 1px solid hsl(var(--tone) 32% 80%); }
+.tree-source button:hover, .tree-source button:focus-visible { outline: 2px solid hsl(var(--tone) 40% 46%); outline-offset: 2px; }
+.tree-tooltip { display: none; position: absolute; z-index: 3; bottom: calc(100% + 7px); right: 0; padding: 9px 12px; white-space: pre-line; color: white; background: var(--ink); font-size: 13px; border-radius: 7px; width: max-content; max-width: min(310px, 70vw); pointer-events: none; }
+.tree-source:hover .tree-tooltip, .tree-source:focus-within .tree-tooltip { display: block; }
+.tree-dialog { width: min(650px, calc(100% - 28px)); color: var(--ink); padding: 22px; max-height: 88vh; overflow-wrap: anywhere; }
+.tree-dialog[open], .tree-dialog form { display: grid; gap: 14px; }
+.tree-dialog::backdrop { background: #17282266; }
+.tree-dialog input { width: 100%; }
+.tree-dialog ul { padding-left: 20px; margin: 0; }
+.tree-dialog .card-actions:last-child { justify-content: end; }
+.tree-assignments { max-height: 40vh; overflow: auto; }
+.tree-assignment, #card-review .tree-assignment { display: grid; grid-template-columns: 1fr 44%; align-items: center; gap: 12px; padding: 10px 0; border-bottom: 1px solid var(--border); }
+.tree-assignment select { min-width: 0; width: 100%; }
+.tree-assignment p { color: var(--muted); font-size: 13px; }
+@media (max-width: 930px) {
+  .tree-area { grid-template-columns: 1fr; gap: 14px; }
+  .tree-list { max-height: 230px; }
+}
+@media (max-width: 680px) {
+  .tree-identity, .tree-content .form-group-identity { grid-template-columns: 1fr; }
+  .tree-property { grid-template-columns: 2.5em minmax(0,1fr) auto; }
+  .tree-property textarea { grid-column: 2 / -1; }
+  .tree-property-tools { grid-column: 2; }
+  .tree-source { justify-self: end; }
+  .tree-assignment, #card-review .tree-assignment { grid-template-columns: 1fr; }
+}

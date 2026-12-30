@@ -28,6 +28,7 @@ from xml.parsers.expat import ExpatError
 import epub
 import form_inheritance
 import form_timeline
+import tree_editor
 import identities
 import novel_analysis
 import analysis_tree
@@ -2518,7 +2519,10 @@ def details(folder, state, review_query=None):
                    'subject_kind': card.get('subject_kind', 'individual'),
                    'wardrobe': wardrobe.normalize(card.get('wardrobe', {}))}
              for key, card in saved_cards.items()}
-    for card in cards.values():
+    overview = summary(state)
+    for character, card in cards.items():
+        if card.get('form_tree') and (state['status'] == 'review_cards' or overview['can_edit_cards']):
+            card['tree_view'] = tree_editor.describe(state, character)
         if card.get('form_groups'):
             groups = {}
             for key, group in card['form_groups'].items():
@@ -2539,7 +2543,7 @@ def details(folder, state, review_query=None):
     last_redraw = state.get('last_redraw')
     if last_redraw and state['exports'] and last_redraw['export'] == state['exports'][0]['filename']:
         last_redraw = None
-    output = {**summary(state), 'settings': project_settings(state['settings']), 'cards': cards,
+    output = {**overview, 'settings': project_settings(state['settings']), 'cards': cards,
               'card_order': card_order, 'scenes': [],
               'wardrobe_groups': wardrobe.DEFAULT_GROUPS, 'last_redraw': last_redraw}
     output['hq_warning'] = state.get('hq_warning', '')
@@ -2682,7 +2686,7 @@ class Handler(BaseHTTPRequestHandler):
         if path == '/' and isinstance(self.server, DesktopServer):
             with LOCK:
                 self.server.deadline = time.monotonic() + 180
-        if path in {'/', '/app.js', '/wardrobe.js', '/style.css'}:
+        if path in {'/', '/app.js', '/wardrobe.js', '/tree-editor.js', '/style.css'}:
             return self.file_reply(STATIC / ('index.html' if path == '/' else path[1:]))
         if path == '/api/projects':
             with LOCK:
@@ -2742,7 +2746,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self.json_reply(summary(state), 201)
             match = re.fullmatch(
                 r'/api/projects/([a-f0-9]{32})/'
-                r'(start|supplement|reset-defaults|resume|pause|cancel|new-task|rename|delete|cards|merge-characters|appearance-version|prompt-settings|prompt-concurrency|workflow|diagnostics|preview-character|preview-outfit|preview-wardrobe|copy-form-wardrobe|generate-wardrobe|generate|rerender|scene|hq|hq-test|hq-settings|apply-hq|export)',
+                r'(start|supplement|reset-defaults|resume|pause|cancel|new-task|rename|delete|cards|merge-characters|tree-editor|appearance-version|prompt-settings|prompt-concurrency|workflow|diagnostics|preview-character|preview-outfit|preview-wardrobe|copy-form-wardrobe|generate-wardrobe|generate|rerender|scene|hq|hq-test|hq-settings|apply-hq|export)',
                 path)
             if not match:
                 return self.json_reply({'error': '页面不存在。'}, 404)
@@ -2866,7 +2870,12 @@ class Handler(BaseHTTPRequestHandler):
                     else:
                         merge_character(state, body.get('source'), target, body.get('target_version'))
                     save(folder, state)
+                elif action == 'tree-editor':
+                    self.wardrobe_card(state, body)
+                    return self.json_reply(tree_editor.request(state, body))
                 elif action == 'appearance-version':
+                    if state['cards'].get(body.get('character'), {}).get('form_tree'):
+                        raise ValueError('请使用形态树编辑器调整该角色。')
                     if state['status'] != 'review_cards' and not summary(state)['can_edit_cards']:
                         raise ValueError('请在可编辑角色卡的状态下调整外貌版本。')
                     if body.get('preview_delete') is True:
@@ -3099,6 +3108,10 @@ class Handler(BaseHTTPRequestHandler):
             card = cards[key]
             if not isinstance(change, dict):
                 raise ValueError(f'{card["name"]}：角色卡格式无效。')
+            if card.get('form_tree'):
+                if change and tree_editor.commit(state, key, change):
+                    changed.add(key)
+                continue
             subject_kind = change.get('subject_kind', card.get('subject_kind', 'individual'))
             if subject_kind not in ('individual', 'group'):
                 raise ValueError(f'{card["name"]}：请选择个体或群体。')

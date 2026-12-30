@@ -1098,6 +1098,7 @@ function attachCardWardrobe(key, card, readAppearance, cardKey, paused) {
 }
 
 function drawCardEditor(key, card, allowRedraw) {
+  if (card.tree_view) return drawTreeCardEditor(key, card, allowRedraw);
   if (card.form_groups) return drawGroupedCardEditor(key, card, allowRedraw);
   const editor = element('article', undefined, 'card-editor panel');
   editor.dataset.cardId = key;
@@ -2804,6 +2805,7 @@ $('card-form').addEventListener('submit', (event) => {
     const redrawChanges = event.submitter?.id === 'redraw-changed-cards';
     const paused = editingCards && project.can_edit_paused_cards;
     const editors = Array.from($('card-editors').children);
+    await Promise.all(editors.map(editor => editor.waitForTree?.()));
     const cards = cardChanges();
     const redrawCards = editors.filter((editor) => editor.querySelector('[data-redraw-card]')?.checked)
       .map((editor) => editor.dataset.cardId);
