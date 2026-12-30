@@ -1557,7 +1557,9 @@ def card_appearance(card):
             continue
         colors.append(value if re.search(COLOR_PATTERNS[key], value, re.I) else f'{key.replace("_", " ")} {value}')
     traits = saved.get('traits', original_card_traits(card))
-    return ', '.join(dict.fromkeys(filter(None, [saved.get('tag', ''), card_profile(card)['body_form'], *colors, *traits])))
+    parts = filter(None, [saved.get('tag', ''), card_profile(card)['body_form'], *colors, *traits])
+    # Released flat cards could intentionally repeat tags. Preserve them on tree import.
+    return ', '.join(parts if card.get('preserve_trait_repetitions') else dict.fromkeys(parts))
 
 
 def confirmed_appearance_version(card, reference):
