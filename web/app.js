@@ -560,6 +560,7 @@ function updateProjectEditor(state) {
   }
   $('save-project-workflow').disabled = busy || !$('project-workflow').files.length;
   for (const [id, filename] of [['scene-errors-log', 'text-api-errors.jsonl'],
+    ['analysis-usage-log', 'analysis-usage.jsonl'],
     ['scene-responses-log', 'text-api-responses.jsonl']]) {
     const link = $(id);
     link.hidden = !(state.scene_logs || []).includes(filename);
@@ -871,7 +872,7 @@ function openAppearanceVersion(projectId, character, card, version, remove) {
     };
   } else {
     const title = element('input');
-    Object.assign(title, {value: name, maxLength: 60, required: true});
+    Object.assign(title, {value: name, required: true});
     form.append(wardrobeLabel('版本名称', title));
     const fields = {};
     const colorFields = new Map();
@@ -1243,7 +1244,48 @@ function inheritedAppearance(shared, change) {
   return appearance;
 }
 
+function inheritedBase(group, version) {
+  const chain = [];
+  const seen = new Set([version]);
+  let form = group.forms[version];
+  while (form.parent !== undefined) {
+    if (seen.has(form.parent) || !Object.hasOwn(group.forms, form.parent)) throw new Error('形态继承关系无效');
+    seen.add(form.parent);
+    form = group.forms[form.parent];
+    chain.push(form);
+  }
+  let base = group.shared;
+  for (const parent of chain.reverse()) {
+    const traits = base.traits.filter(item => !parent.hidden_traits?.includes(item.id));
+    (parent.traits || []).forEach((text, index) => traits.push({id: parent.trait_ids?.[index], text}));
+    base = {...base, colors: {...base.colors, ...parent.colors}, body_form: parent.body_form ?? base.body_form, traits};
+  }
+  return base;
+}
+
+function formRelativeTo(group, version, shared) {
+  const form = group.forms[version];
+  const base = inheritedBase(group, version);
+  const effective = inheritedAppearance(base, form);
+  const change = {clothing_policy: form.clothing_policy, wardrobe: form.wardrobe};
+  if (effective.body_form !== shared.body_form) change.body_form = effective.body_form;
+  const colors = Object.fromEntries(Object.entries(effective.colors).filter(([field, color]) => color !== shared.colors[field]));
+  const sharedTexts = new Set(shared.traits.map(trait => trait.text));
+  const hidden = shared.traits.filter(trait => !effective.traits.includes(trait.text)).map(trait => trait.id);
+  const traits = effective.traits.filter(text => !sharedTexts.has(text));
+  if (Object.keys(colors).length) change.colors = colors;
+  if (hidden.length) change.hidden_traits = hidden;
+  if (traits.length) {
+    const ids = new Map(base.traits.map(row => [row.text, row.id]));
+    (form.traits || []).forEach((text, i) => ids.set(text, form.trait_ids?.[i]));
+    change.traits = traits;
+    change.trait_ids = traits.map(text => ids.get(text) || wardrobeId());
+  }
+  return change;
+}
+
 function drawFormAppearance(shared, change, onChange, singleForm) {
+  const child = change.parent !== undefined;
   const panel = element('section', undefined, 'card-shared-fields');
   const colors = element('div', undefined, 'field-row');
   const choices = new Map();
@@ -1254,7 +1296,7 @@ function drawFormAppearance(shared, change, onChange, singleForm) {
     const value = body ? change.body_form : change.colors?.[key];
     const absent = !body && value !== undefined && colorNotApplicable(value);
     const mode = element('select');
-    mode.append(new Option('适用共享', 'inherit'));
+    mode.append(new Option(child ? '继承父形态' : '适用共享', 'inherit'));
     if (!body) mode.append(new Option('不适用', 'absent'));
     mode.append(new Option('自定义', 'override'));
     mode.value = value === undefined ? 'inherit' : absent ? 'absent' : 'override';
@@ -1294,6 +1336,7 @@ function drawFormAppearance(shared, change, onChange, singleForm) {
     const current = body ? shared.body_form : shared.colors[key];
     const notApplicable = !body && colorNotApplicable(current || '');
     const usingShared = mode.value === 'inherit';
+    input.readOnly = child && usingShared;
     input.disabled = mode.value === 'absent';
     input.required = !body && mode.value === 'override';
     if (mode.value === 'override' && choice.custom === undefined) {
@@ -1320,6 +1363,10 @@ function drawFormAppearance(shared, change, onChange, singleForm) {
     const option = element('label', undefined, 'form-trait-applicability');
     option.append(check, '不适用');
     field.parentElement.classList.add('form-shared-trait-row');
+    if (child) {
+      field.readOnly = true;
+      field.parentElement.querySelector('button').hidden = true;
+    }
     field.after(option);
     sharedRows.set(id, {field, check});
     return field;
@@ -1328,8 +1375,12 @@ function drawFormAppearance(shared, change, onChange, singleForm) {
 
   const extra = element('div', undefined, 'trait-list');
   const addExtraButton = wardrobeButton(singleForm ? '添加特征' : '添加独有特征', () => addExtra('').focus());
-  const addExtra = value => appendTraitRow(extra, value, () => { onChange(); addExtraButton.focus(); });
-  (change.traits || []).forEach(addExtra);
+  function addExtra(value, id = wardrobeId()) {
+    const field = appendTraitRow(extra, value, () => { onChange(); addExtraButton.focus(); });
+    field.dataset.traitId = id;
+    return field;
+  }
+  (change.traits || []).forEach((text, index) => addExtra(text, change.trait_ids?.[index]));
 
   function readShared() {
     return {...shared, traits: [...sharedRows].flatMap(([id, {field}]) => {
@@ -1349,8 +1400,12 @@ function drawFormAppearance(shared, change, onChange, singleForm) {
     if (Object.keys(colors).length) values.colors = colors;
     const hiddenTraits = [...sharedRows].filter(([, {field, check}]) => check.checked && field.value.trim()).map(([id]) => id);
     if (hiddenTraits.length) values.hidden_traits = hiddenTraits;
-    const traits = [...extra.querySelectorAll('[data-character-trait]')].map(field => field.value.trim()).filter(Boolean);
-    if (traits.length) values.traits = traits;
+    const fields = [...extra.querySelectorAll('[data-character-trait]')].filter(field => field.value.trim());
+    if (fields.length) {
+      values.traits = fields.map(field => field.value.trim());
+      values.trait_ids = fields.map(field => field.dataset.traitId);
+    }
+    if (child) values.parent = change.parent;
     return values;
   }
 
@@ -1358,8 +1413,10 @@ function drawFormAppearance(shared, change, onChange, singleForm) {
   sharedActions.append(addSharedButton);
   const extraActions = element('div', undefined, 'card-actions');
   extraActions.append(addExtraButton);
-  panel.append(element('h4', '外貌'), element('p', '适用共享时，编辑输入框会更新组内共享值。', 'hint'),
-    colors, bodyField, element('strong', '共享特征'), sharedTraits, sharedActions,
+  sharedActions.hidden = child;
+  panel.append(element('h4', '外貌'), element('p', child ? '继承值随父形态更新。可自定义本形态的差异。' :
+    '适用共享时，编辑输入框会更新组内共享值。', 'hint'),
+    colors, bodyField, element('strong', child ? '继承特征' : '共享特征'), sharedTraits, sharedActions,
     element('strong', singleForm ? '其他外貌' : '独有特征'), extra, extraActions);
   for (const list of [sharedTraits, extra]) list.addEventListener('input', onChange);
   return {panel, read, readShared};
@@ -1488,7 +1545,7 @@ function drawGroupedCardEditor(key, card, allowRedraw) {
   formPanel.setAttribute('role', 'tabpanel');
   const preview = element('pre');
   const groupName = element('input');
-  Object.assign(groupName, {maxLength: 60, required: true});
+  Object.assign(groupName, {required: true});
   const subjectKind = subjectKindSelect();
   const formKind = element('select');
   formKind.append(new Option('未判定', 'unknown'), new Option('人形生物', 'humanoid'), new Option('非人形生物', 'nonhumanoid'));
@@ -1517,11 +1574,13 @@ function drawGroupedCardEditor(key, card, allowRedraw) {
     current.subject_kind = subjectKind.value;
     current.shared.form_kind = formKind.value;
     if (!appearanceEditor) return;
-    current.shared = {...appearanceEditor.readShared(), form_kind: formKind.value};
+    if (current.forms[versionId()].parent === undefined) {
+      current.shared = {...appearanceEditor.readShared(), form_kind: formKind.value};
+    }
     current.forms[versionId()] = {clothing_policy: policy.value, wardrobe: clothing.read(), ...appearanceEditor.read()};
-    const ids = new Set(current.shared.traits.map(trait => trait.id));
-    for (const form of Object.values(current.forms)) {
+    for (const [id, form] of Object.entries(current.forms)) {
       if (!form.hidden_traits) continue;
+      const ids = new Set(inheritedBase(current, id).traits.map(trait => trait.id));
       form.hidden_traits = form.hidden_traits.filter(id => ids.has(id));
       if (!form.hidden_traits.length) delete form.hidden_traits;
     }
@@ -1574,7 +1633,35 @@ function drawGroupedCardEditor(key, card, allowRedraw) {
       return;
     }
     const form = group().forms[version];
-    appearanceEditor = drawFormAppearance(group().shared, form, updatePreview, Object.keys(names).length === 1);
+    const parent = element('select');
+    parent.append(new Option('形态组共享特征', 'group'));
+    for (const id of Object.keys(group().forms)) {
+      let ancestor = id;
+      while (ancestor !== undefined && ancestor !== version) ancestor = group().forms[ancestor].parent;
+      if (ancestor === undefined) parent.append(new Option(names[id], 'form:' + id));
+    }
+    parent.value = form.parent === undefined ? 'group' : 'form:' + form.parent;
+    parent.addEventListener('change', () => {
+      saveDraft();
+      const current = group();
+      if (parent.value === 'group') {
+        current.forms[version] = formRelativeTo(current, version, current.shared);
+      } else {
+        const selected = parent.value.slice(5);
+        const source = current.forms[selected];
+        if (source.traits && !source.trait_ids) source.trait_ids = source.traits.map(() => wardrobeId());
+        current.forms[version].parent = selected;
+      }
+      for (const [id, child] of Object.entries(current.forms)) {
+        if (child.hidden_traits) {
+          const ids = new Set(inheritedBase(current, id).traits.map(trait => trait.id));
+          child.hidden_traits = child.hidden_traits.filter(t => ids.has(t));
+        }
+      }
+      drawForm();
+    });
+    appearanceEditor = drawFormAppearance(inheritedBase(group(), version), form, updatePreview,
+      Object.keys(names).length === 1);
     policy = clothingPolicySelect(form.clothing_policy);
     clothing = attachCardWardrobe(key, {...card, wardrobe: form.wardrobe}, readAppearance, apiKey, paused);
     const copyButtons = [];
@@ -1604,20 +1691,25 @@ function drawGroupedCardEditor(key, card, allowRedraw) {
       moveHint.hidden = true;
       saveDraft();
       const previous = group().forms[version];
-      const effective = inheritedAppearance(group().shared, previous);
-      const change = {clothing_policy: previous.clothing_policy, wardrobe: previous.wardrobe};
+      const effective = inheritedAppearance(inheritedBase(group(), version), previous);
       let target = destination.value;
       if (target === 'new') {
         target = wardrobeId();
         const used = new Set(Object.values(groupDrafts).map(group => group.name));
         let label = names[version];
-        for (let suffix = 2; used.has(label); suffix++) label = names[version].slice(0, 54) + '（' + suffix + '）';
+        for (let suffix = 2; used.has(label); suffix++) label = names[version] + '（' + suffix + '）';
         const {clothing_policy, traits, ...shared} = effective;
         groupDrafts[target] = {name: label, forms: {}, subject_kind: group().subject_kind,
           shared: {...shared, traits: traits.map(text => ({id: wardrobeId(), text}))}};
       } else {
         const destinationGroup = groupDrafts[target];
         const shared = destinationGroup.shared;
+        if (Object.keys(destinationGroup.forms).some(id => names[id] === names[version])) {
+          destination.value = '';
+          moveHint.textContent = '目标组已有同名形态，请先重命名。';
+          moveHint.hidden = false;
+          return;
+        }
         if (destinationGroup.subject_kind !== group().subject_kind ||
           (effective.form_kind !== 'unknown' && shared.form_kind !== 'unknown' && effective.form_kind !== shared.form_kind)) {
           destination.value = '';
@@ -1625,14 +1717,10 @@ function drawGroupedCardEditor(key, card, allowRedraw) {
           moveHint.hidden = false;
           return;
         }
-        if (effective.body_form !== shared.body_form) change.body_form = effective.body_form;
-        const colors = Object.fromEntries(Object.entries(effective.colors).filter(([field, color]) => color !== shared.colors[field]));
-        const sharedTexts = new Set(shared.traits.map(trait => trait.text));
-        const hidden = shared.traits.filter(trait => !effective.traits.includes(trait.text)).map(trait => trait.id);
-        const traits = effective.traits.filter(text => !sharedTexts.has(text));
-        if (Object.keys(colors).length) change.colors = colors;
-        if (hidden.length) change.hidden_traits = hidden;
-        if (traits.length) change.traits = traits;
+      }
+      const change = formRelativeTo(group(), version, groupDrafts[target].shared);
+      for (const [id, child] of Object.entries(group().forms)) {
+        if (child.parent === version) group().forms[id] = formRelativeTo(group(), id, group().shared);
       }
       delete group().forms[version];
       selectedForms.delete(groupId);
@@ -1641,7 +1729,9 @@ function drawGroupedCardEditor(key, card, allowRedraw) {
       selectedForms.set(target, version);
       drawGroup();
     });
-    formPanel.replaceChildren(wardrobeLabel('移动此形态到', destination), moveHint, appearanceEditor.panel,
+    const parentField = wardrobeLabel('外貌继承自', parent);
+    parentField.hidden = parent.options.length === 1;
+    formPanel.replaceChildren(wardrobeLabel('移动此形态到', destination), moveHint, parentField, appearanceEditor.panel,
       controls, element('p', '生效的外貌提示词', 'hint'), preview,
       wardrobeLabel('本形态服装策略', policy), clothing.panel);
     updatePreview();
@@ -1687,7 +1777,7 @@ function castCountFields(scene, state) {
   for (const key of scene.cast) {
     if ((scene.cast_subject_kinds?.[key] || state.cards[key].subject_kind) === 'group') continue;
     const field = element('input');
-    Object.assign(field, { type: 'number', min: '1', max: state.max_cast_copies, required: true });
+    Object.assign(field, { type: 'number', min: '1', required: true });
     field.value = scene.cast_counts?.[key] || 1;
     field.defaultValue = field.value;
     inputs.set(key, field);
@@ -1750,7 +1840,11 @@ function drawCardReview(state) {
   }
   if (allowRedraw) message += '改卡后会重绘该人物的出场场景，旧图保留供对照。';
   drawScenePlan(state);
-  if (!state.scenes.length && !editingCards) message = '没有可绘制的场景。可以调整选幕要求后重新分析。';
+  if (!state.scenes.length && !editingCards) {
+    message = state.scene_exceptions?.some(row => row.missing)
+      ? '暂未选中场景。可以点击「补提取缺幕」继续选幕。'
+      : '没有可绘制的场景。可以调整选幕要求后重新分析。';
+  }
   const ready = state.status === 'ready';
   if (ready) message = '修改角色后，重绘该角色出场且未跳过的场景，每幕生成 ' + state.settings.candidate_count +
     ' 张。多人同幕只重绘一次，新图生成成功后解除该幕旧图的锁定，只从新图中选用。旧图仍可手动选回。';
@@ -1965,7 +2059,7 @@ function drawScene(scene) {
     const version = scene.resolved_cast_versions?.[slot] || '';
     const group = formGroupFor(card, version);
     if (!group) return [slot, card];
-    const appearance = inheritedAppearance(group.shared, group.forms[version]);
+    const appearance = inheritedAppearance(inheritedBase(group, version), group.forms[version]);
     return [slot, {...card, wardrobe: group.forms[version].wardrobe, editable_appearance: appearance}];
   }));
   const countEditor = castCountFields(scene, project);

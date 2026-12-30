@@ -1,4 +1,5 @@
 import argparse
+import copy
 import hashlib
 import json
 import math
@@ -25,8 +26,10 @@ from urllib.parse import parse_qs, quote, urlsplit
 from xml.parsers.expat import ExpatError
 
 import epub
+import form_inheritance
 import form_timeline
 import identities
+import novel_analysis
 import planner
 import txt_book
 import scoring_client
@@ -34,7 +37,7 @@ import wardrobe
 import wardrobe_import
 from providers import (
     DEFAULT_LOG_RAW_SCENE_RESPONSES, DEFAULT_MANUAL_PROMPT_CONCURRENCY, MAX_PROMPT_CONCURRENCY,
-    SCENE_ERROR_LOG, SCENE_RESPONSE_LOG,
+    SCENE_ERROR_LOG, SCENE_RESPONSE_LOG, ANALYSIS_USAGE_LOG,
     SCENE_OUTPUT_BASE_TOKENS, SCENE_OUTPUT_TOKENS_PER_SCENE,
     ComfyAPI, ProviderError, ScenePromptError, TextAPI, base_url, parallel_batches, prompt_concurrency_mode, prompt_text,
 )
@@ -379,8 +382,9 @@ def analysis_scope(payload, attempt):
 
 def migrate_analysis_scopes(folder, state, book, cached, remaining, supplement):
     # Hash-only checkpoints can be matched using the settings that produced the requests.
-    if not any('analysis_scope' not in row and bool(row.get('supplement')) == (supplement is not None)
-               for row in cached.values()):
+    unmatched = sum('analysis_scope' not in row and bool(row.get('supplement')) == (supplement is not None)
+                    for row in cached.values())
+    if not unmatched:
         return
     attempt = state.get('supplement_attempt') if supplement is not None else None
     covered = defaultdict(list)
@@ -391,7 +395,7 @@ def migrate_analysis_scopes(folder, state, book, cached, remaining, supplement):
                 covered[anchor].append((offset, offset + length))
     changed = False
     previous_remaining = remaining if supplement is None else None
-    layouts = ({}, {'previous_layout': True}, {'limit_scenes': False})
+    layouts = ({'legacy_protocol': True}, {'previous_layout': True}, {'limit_scenes': False}, {})
     requests = chain.from_iterable(analysis_requests(book, state['settings'], previous_remaining, supplement, **layout)
                                    for layout in layouts)
     for payload in requests:
@@ -405,6 +409,9 @@ def migrate_analysis_scopes(folder, state, book, cached, remaining, supplement):
             for anchor, offset, length in scope['spans']:
                 covered[anchor].append((offset, offset + length))
             changed = True
+            unmatched -= 1
+            if not unmatched:
+                break
     if changed:
         atomic(folder / 'analysis-batches.json', json.dumps(cached, ensure_ascii=False).encode('utf-8'))
 
@@ -441,11 +448,13 @@ def boundary_forms(result, positions):
     anchor, offset, length = scope['spans'][-1]
     candidates = defaultdict(set)
     for row in result.get('form_ranges', ()):
-        if row['through'] == anchor and row.get('named'):
+        if row.get('local_through', row['through']) == anchor and row.get('named') and row.get('continues', True):
             candidates[identities.name_key(row['name'])].add((row['form'], row['anchor'], row['quote']))
 
+    # Only older analyses need to infer the last state from individual observations.
+    # A cited design with no interval (e.g. a borrowed body) is not a new active state.
     last_observed = defaultdict(set)
-    for row in result['observations']:
+    for row in result['observations'] if 'form_designs' not in result else ():
         form = row.get('appearance_version')
         if form and row.get('identity_kind', 'named') == 'named':
             name = identities.name_key(row['name'])
@@ -462,7 +471,38 @@ def boundary_forms(result, positions):
         form, source, quote = min(latest_states)
         forms[name] = {'name': form, 'anchor': source, 'quote': quote,
                        'at_boundary': bool(confirmed) or source == anchor}
+    if result.get('interval_analysis'):
+        for design in result.get('form_designs', ()):
+            current = forms.get(identities.name_key(design['name']))
+            if current and current['name'] == design['form']:
+                current.update(group=design['group'], label=design.get('label', design['form']))
     return (anchor, offset + length), forms
+
+
+def form_handoffs(result, positions):
+    """First visible moment, or an earlier explicit range, for each named character."""
+    named = {identities.name_key(obs['name']) for obs in result['observations']
+             if obs.get('identity_kind') == 'named'}
+    starts = {}
+    for scene in result['scenes']:
+        for name in scene['cast']:
+            key = identities.name_key(name)
+            if key in named:
+                starts[key] = min(starts.get(key, scene['anchor']), scene['anchor'], key=positions.get)
+    for span in result['form_ranges']:
+        key = identities.name_key(span['name'])
+        if span.get('named') and key in starts:
+            starts[key] = min(starts[key], span['from'], key=positions.get)
+    aliases = defaultdict(set)
+    for obs in result['observations']:
+        key = identities.name_key(obs['name'])
+        if key in starts:
+            for alias in obs.get('aliases', ()):
+                aliases[identities.name_key(alias)].add(key)
+    for alias, owners in aliases.items():
+        if len(owners) == 1:
+            starts.setdefault(alias, starts[next(iter(owners))])
+    return starts
 
 
 def extract_book(folder, state, book, api, stop, *, supplement=None, known_observations=()):
@@ -483,7 +523,12 @@ def extract_book(folder, state, book, api, stop, *, supplement=None, known_obser
     covered = defaultdict(list)
     for key in sorted(completed, key=lambda key: (*positions[completed[key]['analysis_scope']['spans'][0][0]],
                                                   completed[key]['analysis_scope']['spans'][0][1])):
-        result = results[key] = completed[key]
+        result = completed[key]
+        if 'form_designs' in result and 'form_ranges' in result and not result.get('interval_analysis'):
+            # The previous two-turn format already stored ranges alongside events.
+            result = {field: value for field, value in result.items() if field != 'form_events'}
+            result['interval_analysis'] = True
+        results[key] = result
         scope = result['analysis_scope']
         allocated.update({int(group): target for group, target in scope['targets'].items()})
         for anchor, offset, length in scope['spans']:
@@ -493,8 +538,12 @@ def extract_book(folder, state, book, api, stop, *, supplement=None, known_obser
     paragraphs = [(p['id'], len(p['text'])) for ch in book['chapters'] for p in ch['paragraphs']]
     preceding = {next_anchor: (anchor, end) for (anchor, end), (next_anchor, _) in zip(paragraphs, paragraphs[1:])}
     profiles, boundaries = {}, {}
+    open_batches = {}
+    pending_file = folder / 'analysis-pending.json'
 
     def record_profiles(result):
+        if supplement is None:
+            novel_analysis.upgrade_saved_designs(result)
         identities.add_profiles(profiles, result, positions)
         boundary = boundary_forms(result, positions)
         if boundary is None:
@@ -502,8 +551,36 @@ def extract_book(folder, state, book, api, stop, *, supplement=None, known_obser
         point, legacy_forms = boundary
         first, offset, _ = result['analysis_scope']['spans'][0]
         previous = (first, offset) if offset else preceding.get(first)
-        # A contiguous checkpoint consumes its predecessor, including when the character never appears.
-        _, states = boundaries.pop(previous, ({}, {}))
+        prior, states = boundaries.pop(previous, ({}, {}))
+        if result.get('interval_analysis'):
+            # Only a selected appearance can replace a carry. An absent character
+            # advances to this boundary without acquiring a new scene or citation.
+            starts = form_handoffs(result, positions)
+            absent = {key: form for key, form in prior.items() if key not in starts and form.get('at_boundary')}
+            renewed = {(identities.name_key(row['name']), identities.name_key(row['form']))
+                       for row in result['form_ranges'] if row.get('named') and row.get('continued_from_prior')}
+            pending = [row for row in result['form_ranges'] if row.get('named') and row.get('continues')]
+            for row in open_batches.pop(previous, ()):
+                key = identities.name_key(row['name'])
+                if (key, identities.name_key(row['form'])) in renewed:
+                    continue
+                # Preserve the original interval for scene binding and checkpoint replay.
+                row.setdefault('local_through', row['through'])
+                if key not in starts:
+                    row.update(through=point[0], end_offset=point[1])
+                    pending.append(row)
+                else:
+                    # end_before and the new start share one boundary. "through" is
+                    # inclusive, so it must refer to the preceding paragraph/fragment.
+                    start = starts[key]
+                    end = previous if start == first else preceding[start]
+                    row.update(through=end[0], end_offset=end[1], end_before=start, continues=False)
+                    if start == first and offset:
+                        row['end_before_offset'] = offset
+            open_batches[point] = pending
+            boundaries[point] = {**absent, **legacy_forms}, {}
+            return
+        # Older checkpoints encoded changes as actions.
         for event in result.get('form_events', ()):
             if not event['named']:
                 continue
@@ -520,6 +597,26 @@ def extract_book(folder, state, book, api, stop, *, supplement=None, known_obser
         record_profiles(result)
     if known_observations:
         identities.add_profiles(profiles, {'scenes': [], 'observations': known_observations}, positions)
+    def earlier_passages(labels, before):
+        """Find short first mentions locally for names in the provisional roster."""
+        if not labels:
+            return
+        pattern = re.compile('|'.join(re.escape(name) for name in sorted(labels, key=lambda s: (-len(s), s))))
+        remaining = dict.fromkeys(labels, 2)
+        for chapter in book['chapters']:
+            for paragraph in chapter['paragraphs']:
+                pid, text = paragraph['id'], paragraph['text']
+                if pid == before or not remaining:
+                    return
+                for match in pattern.finditer(text):
+                    name = match[0]
+                    if name in remaining:
+                        remaining[name] -= 1
+                        if not remaining[name]:
+                            del remaining[name]
+                        yield pid, text[max(0, match.start() - 100):match.end() + 240]
+                        break
+
     def extract_batches(batches, activity):
         for index, payload in enumerate(batches, 1):
             check_cancelled(stop)
@@ -534,7 +631,7 @@ def extract_book(folder, state, book, api, stop, *, supplement=None, known_obser
                 anchor, offset = paragraph['id'], paragraph.get('offset', 0)
                 previous = (anchor, offset) if offset else preceding.get(anchor)
                 prior, _ = boundaries.get(previous, ({}, {}))
-                active = {name for name, form in prior.items() if form.get('temporary_forms') or 'return_to' in form}
+                active = {name for name, form in prior.items() if form.get('at_boundary')}
                 roster = identities.relevant_profiles(profiles, payload, active) if profiles else []
                 history = {}
                 if settings.get('allow_appearance_versions'):
@@ -548,13 +645,44 @@ def extract_book(folder, state, book, api, stop, *, supplement=None, known_obser
                             history[name] = sorted(earlier, key=lambda row: positions[row['anchor']], reverse=True)[:2]
                 request = planner.with_character_profiles(payload, roster, settings, prior_forms=prior,
                                                           form_history=history)
-                result = planner.extract(api, request, batch_number=index, batch_total=len(batches))
-            if 'analysis_scope' not in result:
-                cached[key] = {**result, 'analysis_scope': analysis_scope(payload, attempt)}
-                atomic(results_file, json.dumps(cached, ensure_ascii=False).encode('utf-8'))
+                catalog = {key: item['form_designs'] for key, item in profiles.items()
+                           if item.get('form_designs') and item['identity_kind'] == 'named'}
+                request_key = analysis_checkpoint_key(request, attempt)
+                pending = read(folder, pending_file.name) if pending_file.exists() else {}
+
+                def save_selection(data):
+                    atomic(pending_file, json.dumps({'key': request_key, 'selection': data},
+                                                    ensure_ascii=False).encode('utf-8'))
+
+                def phase_progress(phase, session):
+                    check_cancelled(stop)
+                    step = '选幕与角色档案' if phase == 'candidates' else '场景与出镜关联'
+                    retry = ' · 重建会话' if session == 2 else ''
+                    update(folder, state, 'planning', f'{activity}第 {index} / {len(batches)} 批（{label}）· {step}{retry}')
+
+                saved = pending.get('selection') if pending.get('key') == request_key else None
+                result = planner.extract(api, request, batch_number=index, batch_total=len(batches),
+                                         settings=settings, saved=saved, save=save_selection, progress=phase_progress,
+                                         design_catalog=catalog, local_prior=prior,
+                                         earlier_passages=lambda labels: earlier_passages(labels, anchor))
             if key not in results:
+                if 'analysis_scope' not in result:
+                    cached[key] = {**result, 'analysis_scope': analysis_scope(payload, attempt)}
+                # Apply labels only after turn 2 succeeds. The immutable form reference keeps
+                # scene bindings, parent links and time ranges valid across a rename.
+                for change in result.get('form_updates', ()):
+                    owner, ref = identities.name_key(change['name']), identities.name_key(change['form'])
+                    fields = {k: v for k, v in change.items() if k not in ('name', 'form')}
+                    profiles[owner]['form_designs'][ref].update(fields)
+                    for earlier in results.values():
+                        for design in earlier.get('form_designs', ()):
+                            if identities.name_key(design['name']) == owner and identities.name_key(design['form']) == ref:
+                                design.update(fields)
                 results[key] = cached[key]
                 record_profiles(results[key])
+                # Commit the new batch and its predecessor's end markers together.
+                atomic(results_file, json.dumps(cached, ensure_ascii=False).encode('utf-8'))
+                pending_file.unlink(missing_ok=True)
 
     batches = analysis_requests(book, settings, remaining, supplement, allocated=allocated, covered_anchors=covered)
     extract_batches(batches, '正在分析' if supplement is None else '正在补提取场景')
@@ -573,7 +701,9 @@ def analyze_book(folder, state, book, api, stop):
         state.update(groups=groups, scenes=scenes, evidence=evidence)
         save(folder, state)
     collect_character_cards(folder, state, api, stop, state['evidence'])
-    if settings.get('allow_appearance_versions') and finalize_scene_forms(state['scenes'], state['cards']):
+    if settings.get('allow_appearance_versions'):
+        planner.resolve_body_references(state['cards'], state['cards'])
+        finalize_scene_forms(state['scenes'], state['cards'])
         save(folder, state)
 
 
@@ -695,22 +825,33 @@ def supplement_scenes(folder, state, book, api, stop):
         known.update(card.get('appearance_version_aliases', {}))
         novel = {name: version for name, version in entry['observed_versions'].items() if name not in known}
         if novel and settings.get('allow_appearance_versions'):
+            parents = {}
+            for version in novel.values():
+                parent = version.get('design', {}).get('parent')
+                if parent:
+                    source = planner.confirmed_appearance_version(card, identities.name_key(parent))
+                    if source is not None:
+                        parents[parent] = planner.editable_card(planner.card_for_version(card, source))
+            default_group = card.get('form_groups', {}).get(planner.form_group_id(card, ''), {})
             evidence[key] = {**entry, 'observed_versions': novel,
                              'existing_appearance': {'default_name': card.get('default_appearance_name'),
-                                                     'default': planner.editable_card(card),
+                                                     'default': planner.editable_card(planner.card_for_version(card, '')),
+                                                     'parents': parents, 'default_group': default_group.get('name', ''),
                                                      'version_names': [part['name'] for part in
                                                                        card.get('appearance_versions', {}).values()]}}
     check_cancelled(stop)
     cards = collect_character_cards(folder, state, api, stop, evidence, supplement=True)
     check_cancelled(stop)
     for key in cards.keys() & state['cards'].keys():
-        existing = state['cards'][key]
+        existing = copy.deepcopy(state['cards'][key])
         generated = cards[key]
         known = planner.appearance_version_names(existing)
         variants = existing.setdefault('appearance_versions', {})
         remap = {'': ''}
         for version, part in generated['appearance_versions'].items():
-            target = known.get(identities.name_key(part['name']), version)
+            design = evidence[key]['observed_versions'][version].get('design')
+            label = f"{design['group']} / {part['name']}" if design else part['name']
+            target = known.get(identities.name_key(label), version)
             remap[version] = target
             if target:
                 variants.setdefault(target, part)
@@ -718,8 +859,7 @@ def supplement_scenes(folder, state, book, api, stop):
         existing.setdefault('appearance_version_aliases', {}).update(
             {source: remap[target] for source, target in generated['appearance_version_aliases'].items()})
         if variants:
-            planner.add_form_groups(existing, [version for version in ('', *variants)
-                                               if planner.form_group_id(existing, version) is None])
+            planner.add_supplement_forms(existing, evidence[key]['observed_versions'])
         cards[key] = existing
     skipped = 0
     for group, count in missing.items():
@@ -730,6 +870,7 @@ def supplement_scenes(folder, state, book, api, stop):
     state['scenes'].extend(new_scenes)
     state['cards'].update(cards)
     if settings.get('allow_appearance_versions'):
+        planner.resolve_body_references(state['cards'], cards)
         finalize_scene_forms(new_scenes, state['cards'])
     state.setdefault('evidence', {}).update(evidence)
     state['supplement_result'] = {'added': sum(added.values()), 'skipped': skipped}
@@ -900,6 +1041,19 @@ def invalidate_form_wardrobe(scene, slot, previous, updated, *, moved=False):
 def edit_grouped_card(state, key, change):
     cards = state['cards']
     card = cards[key]
+    if not card.get('appearance_versions') and 'traits' in change and 'form_groups' not in change:
+        # Older clients send a flat edit for a single drawable form.
+        appearance = planner.card_override(change, allow_empty_colors=True)
+        current = planner.card_for_version(card, '')
+        flat = {**planner.editable_card(current), **appearance, 'name': card['name'],
+                'wardrobe': change.get('wardrobe', current['wardrobe']),
+                'subject_kind': change.get('subject_kind', current['subject_kind']),
+                'default_appearance_name': card['default_appearance_name']}
+        planner.add_form_groups(flat, [''])
+        group_id = planner.form_group_id(card, '')
+        group = next(iter(flat['form_groups'].values()))
+        group['name'] = card['form_groups'][group_id]['name']
+        change = {'form_groups': {group_id: group}, 'tag': appearance['tag']}
     if change.keys() - {'form_groups', 'tag', 'subject_kind'}:
         raise ValueError('形态组角色请在对应组内编辑外貌和衣柜。')
     previous_tag = (card.get('override') or {}).get('tag', '')
@@ -1080,12 +1234,14 @@ def change_appearance_version(state, card_key, source, body):
     card, variants, affected = affected_form_slots(state, card_key, source)
     if body.get('delete') is not True:
         label = body.get('name')
-        others = [part['name'] for key, part in variants.items() if key != source]
-        if source:
+        group_id = planner.form_group_id(card, source)
+        others = [part['name'] for key, part in variants.items()
+                  if key != source and planner.form_group_id(card, key) == group_id]
+        if source and planner.form_group_id(card, '') == group_id:
             others.append(card['default_appearance_name'])
-        if (not isinstance(label, str) or not 1 <= len(label.strip()) <= 60
+        if (not isinstance(label, str) or not label.strip()
                 or identities.name_key(label.strip()) in {identities.name_key(name) for name in others}):
-            raise ValueError('请填写最多 60 个字符且不重复的版本名称。')
+            raise ValueError('形态名称不能为空或在同组内重复。')
         previous_name = variants[source]['name'] if source else card['default_appearance_name']
         card.setdefault('appearance_version_aliases', {}).setdefault(identities.name_key(previous_name), source)
         if source:
@@ -1139,14 +1295,22 @@ def change_appearance_version(state, card_key, source, body):
         for scene, slots in affected:
             for slot in slots:
                 invalidate_form_wardrobe(scene, slot, old_card, new_card, moved=source_group != target_group)
+        form_inheritance.flatten_children(card['form_groups'][source_group], source)
         card['form_groups'][source_group]['forms'].pop(source)
+        references = card.get('body_references', {})
+        references.pop(source, None)
         if not source:
             forms = card['form_groups'][target_group]['forms']
             forms[''] = forms.pop(replacement)
+            for change in forms.values():
+                if change.get('parent') == replacement:
+                    change['parent'] = ''
+            if replacement in references:
+                references[''] = references.pop(replacement)
     aliases = card.setdefault('appearance_version_aliases', {})
     if source:
         deleted = variants.pop(source)
-        aliases[identities.name_key(deleted['name'])] = replacement
+        aliases.setdefault(identities.name_key(deleted['name']), replacement)
         aliases[source] = replacement
         for key, value in list(aliases.items()):
             if value == source:
@@ -1157,7 +1321,7 @@ def change_appearance_version(state, card_key, source, body):
         for part in variants.values():
             if 'subject_kind' not in part['profile']:
                 part.setdefault('subject_kind', card.get('subject_kind', 'individual'))
-        aliases[identities.name_key(card['default_appearance_name'])] = ''
+        aliases.setdefault(identities.name_key(card['default_appearance_name']), '')
         aliases[replacement] = ''
         for key, value in list(aliases.items()):
             if value == replacement:
@@ -2192,7 +2356,7 @@ def summary(state):
 
 
 def diagnostic_files(folder):
-    return [name for name in (SCENE_ERROR_LOG, SCENE_RESPONSE_LOG) if (folder / name).is_file()]
+    return [name for name in (SCENE_ERROR_LOG, SCENE_RESPONSE_LOG, ANALYSIS_USAGE_LOG) if (folder / name).is_file()]
 
 
 REVIEW_PAGE_SIZES = {10, 20, 50, 100}
@@ -2353,8 +2517,7 @@ def details(folder, state, review_query=None):
         last_redraw = None
     output = {**summary(state), 'settings': project_settings(state['settings']), 'cards': cards,
               'card_order': card_order, 'scenes': [],
-              'wardrobe_groups': wardrobe.DEFAULT_GROUPS, 'last_redraw': last_redraw,
-              'max_cast_copies': wardrobe.MAX_CAST_COPIES}
+              'wardrobe_groups': wardrobe.DEFAULT_GROUPS, 'last_redraw': last_redraw}
     output['hq_warning'] = state.get('hq_warning', '')
     output['supplement_result'] = state.get('supplement_result')
     output['settings_source'] = state.get('settings_source', 'initial')
@@ -2524,7 +2687,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.json_reply(value)
         if re.fullmatch(r'images/[a-f0-9]{32}\.(png|jpg)', tail):
             return self.file_reply(folder / tail)
-        if tail in {SCENE_ERROR_LOG, SCENE_RESPONSE_LOG}:
+        if tail in {SCENE_ERROR_LOG, SCENE_RESPONSE_LOG, ANALYSIS_USAGE_LOG}:
             return self.file_reply(folder / tail, tail)
         if tail in {item['filename'] for item in state['exports']}:
             return self.file_reply(folder / tail, f'project-{project[:8]}-{tail}')
@@ -3062,7 +3225,7 @@ class Handler(BaseHTTPRequestHandler):
             counts = body['cast_counts']
             groups = {key for key in scene['cast'] if planner.card_for_scene(scene, key, key, cards).get('subject_kind') == 'group'}
             if (not isinstance(counts, dict) or counts.keys() - set(scene['cast']) or
-                    any(type(n) is not int or not 1 <= n <= wardrobe.MAX_CAST_COPIES or
+                    any(type(n) is not int or n < 1 or
                         (n > 1 and key in groups) for key, n in counts.items())):
                 raise ValueError('请为本幕角色填写有效的出镜数量。')
             previous = scene.get('cast_counts', {})

@@ -181,17 +181,17 @@ def snapshots(scenes, events, positions):
     """Each slot gets its own immutable state. A one-shot override never changes the next slot."""
     schedule = defaultdict(list)
     for key, event in events:
-        schedule[key].append((positions[event['anchor']], 0, event))
+        schedule[key].append((positions[event['anchor']], event.get('offset', 0), 0, event))
     for scene in scenes:
         for key in scene['cast']:
             if key in schedule:
-                schedule[key].append((positions[scene['anchor']], 1, scene))
+                schedule[key].append((positions[scene['anchor']], scene.get('offset', 0), 1, scene))
 
     result = {}
     for key, rows in schedule.items():
         state = State()
         override = None
-        for _, is_scene, row in sorted(rows, key=lambda item: item[:2]):
+        for _, _, is_scene, row in sorted(rows, key=lambda item: item[:3]):
             anchor = row['anchor']
             if not is_scene:
                 if row['action'] == 'scene_only':

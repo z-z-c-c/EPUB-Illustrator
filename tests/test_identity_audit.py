@@ -274,7 +274,9 @@ class IdentityAuditTests(unittest.TestCase):
         self.assertEqual(cards['赫宇']['default_appearance_name'], '幼年')
         self.assertEqual(cards['赫宇']['appearance_version_aliases'], {'幼年': ''})
         self.assertFalse(cards['赫宇']['appearance_versions'])
-        self.assertNotIn('form_groups', cards['赫宇'])
+        group, = cards['赫宇']['form_groups'].values()
+        self.assertEqual(list(group['forms']), [''])
+        self.assertEqual(group['shared']['body_form'], form['body_form'])
 
     def log(self, name):
         return [json.loads(line) for line in (self.folder / name).read_text('utf8').splitlines()]
@@ -343,13 +345,12 @@ class IdentityAuditTests(unittest.TestCase):
         self.assertFalse((self.folder / SCENE_RESPONSE_LOG).exists())
 
     @patch('providers.request')
-    def test_analysis_retries_missing_time_block_and_keeps_explicit_null(self, request):
+    def test_analysis_accepts_missing_time_block_as_unknown(self, request):
         scene = {'anchor': 'c1p1', 'title': '初遇', 'summary': '相遇', 'cast': [], 'kind': 'other'}
-        request.side_effect = [response({'scenes': [row], 'observations': []})
-                               for row in (scene, {**scene, 'time_block': None})]
+        request.return_value = response({'scenes': [scene], 'observations': []})
         result = planner.extract(self.api, self.analysis_payload())
         self.assertIsNone(result['scenes'][0]['time_block'])
-        self.assertIn('missing required fields: time_block', request.call_args.args[1]['messages'][-1]['content'])
+        self.assertEqual(request.call_count, 1)
         self.assertFalse(planner.same_time_block(result['scenes'][0], {}))
 
     @patch('providers.request')
@@ -559,6 +560,8 @@ class IdentityAuditTests(unittest.TestCase):
     def test_same_scene_cannot_merge(self, request):
         def reply(url, body, *args, **kwargs):
             sources = json.loads(body['messages'][1]['content'])['sources']
+            self.assertIn(sources['S03']['self_target'], sources['S02']['seen_together'])
+            self.assertIn('seen_together', body['messages'][0]['content'])
             return response({'merges': [merge('S02', sources['S03']['self_target'])]})
 
         request.side_effect = reply

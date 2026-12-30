@@ -22,7 +22,6 @@ DEFAULT_GROUPS = (
     {'id': 'shoes', 'label': '鞋子', 'conflicts': [], 'description': '外穿鞋类，例如凉鞋、皮鞋、靴子。'},
 )
 DEFAULT_IDS = {group['id'] for group in DEFAULT_GROUPS}
-MAX_CAST_COPIES = 12
 CROWN = re.compile(r'花冠|王冠|皇冠|[头頭]冠|(?:戴在[头頭]上|[头頭]戴).*花[环環]'
                    r'|花[环環].*戴在[头頭]上|\b(?:(?:flower|floral)\s+crown|tiara|diadem)\b')
 HAIR_CLIP = re.compile(r'发夹|发卡|髮夾|髮卡|发绳|發繩|髮繩|发簪|髮簪|\b(?:hair\s+(?:clips?|ties)|hairpins?|barrettes?)\b')
@@ -529,7 +528,7 @@ def original_items(rows, anchor):
                 'source': 'original', 'anchor': anchor}
         if group == 'custom':
             label = row.get('group_label')
-            if not isinstance(label, str) or not label.strip() or len(label.strip()) > 32:
+            if not isinstance(label, str) or not label.strip():
                 continue
             label = ' '.join(label.split())
             key = group_name_key(label)
@@ -542,7 +541,7 @@ def original_items(rows, anchor):
                 if isinstance(conflicts, list):
                     labels = [' '.join(value.split()) for value in conflicts if isinstance(value, str)]
                     targets = {group_name_key(value): value for value in labels
-                               if 0 < len(value) <= 32 and group_name_key(value) != key}
+                               if value and group_name_key(value) != key}
                     if targets:
                         item['group_conflicts'] = list(targets.values())
         group = inferred_group(group, item['prompt'])

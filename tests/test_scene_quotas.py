@@ -81,7 +81,7 @@ class SceneQuotaTests(unittest.TestCase):
     def test_defaults_and_memory(self):
         self.assertTrue(app.DEFAULTS['allow_empty_scenes'])
         self.assertTrue(app.DEFAULTS['limit_scene_output'])
-        self.assertEqual(planner.analysis_budget({}), (2, 500000))
+        self.assertEqual(planner.analysis_budget({}), (2, 200000))
         expected = {'analysis_batch_scene_limit': 100, 'card_concurrency': 4, 'cards_per_batch': 12,
                     'scene_output_tokens_per_scene': 4096}
         for field, value in expected.items():
@@ -115,7 +115,7 @@ class SceneQuotaTests(unittest.TestCase):
             app.remember_defaults(app.clean_settings(dict(legacy, context_window_unit='M')))
             saved = app.load_defaults()
             self.assertEqual(saved['context_window_unit'], 'M')
-            self.assertEqual(planner.analysis_budget(saved), (2, 65536))
+            self.assertEqual(planner.analysis_budget(saved), (2, 26214))
         with self.assertRaises(ValueError):
             app.clean_settings(dict(legacy, context_window_unit='G'))
 
@@ -125,7 +125,8 @@ class SceneQuotaTests(unittest.TestCase):
             for paragraph in chapter['paragraphs']:
                 paragraph['text'] *= 300
         for mode in ('book', 'group', 'chapter'):
-            self.settings.update(mode=mode, target=4, analysis_batch_scene_limit=2, context_window=24000)
+            self.settings.update(mode=mode, target=4, analysis_batch_scene_limit=2, context_window=24000,
+                                 context_split_percent=50)
             with self.subTest(mode=mode):
                 batches = planner.analysis_batches(novel, self.settings)
                 ratio, budget = planner.analysis_budget(self.settings)
@@ -192,7 +193,7 @@ class SceneQuotaTests(unittest.TestCase):
     def test_resplitting_reuses_old_checkpoint_and_keeps_partial_paragraph_coverage(self):
         novel = book(2)
         novel['chapters'][0]['paragraphs'][0]['text'] *= 4000
-        settings = {**self.settings, 'mode': 'book', 'target': 4, 'context_window': 9000}
+        settings = {**self.settings, 'mode': 'book', 'target': 4, 'context_window': 9000, 'context_split_percent': 75}
         state = {'settings': settings}
         first = planner.analysis_batches(novel, settings)[0]
         first_paragraph, = first['chapters'][0]['paragraphs']
@@ -306,7 +307,7 @@ class SceneQuotaTests(unittest.TestCase):
 
     def test_invalid_skips_and_duplicate_anchors(self):
         batch = planner.analysis_batches(book(1), self.settings)[0]
-        for bad in [None, [], {'1': 0}, {'1': -1}, {'1': True}, {'1': '1'}, {'2': 1}, {'1': 2}]:
+        for bad in [None, [], {'1': 0}, {'1': -1}, {'1': True}, {'1': '1.3'}, {'1': 1.3}, {'2': 1}, {'1': 2}]:
             result = planner.extract(Model(reply('c1p1', skipped=bad)), batch)
             self.assertEqual(result['skipped_scenes'], {'1': 0})
         result = planner.extract(Model(reply('c1p1', 'c1p1', skipped={'1': 1})), batch)
@@ -350,7 +351,7 @@ class SceneQuotaTests(unittest.TestCase):
                 paragraph['text'] *= 700
         for mode in ('book', 'group', 'chapter'):
             with self.subTest(mode=mode):
-                settings = {**self.settings, 'mode': mode, 'context_window': 9000}
+                settings = {**self.settings, 'mode': mode, 'context_window': 9000, 'context_split_percent': 75}
                 batches = planner.analysis_batches(novel, settings)
                 self.assertGreater(len(batches), 4)
                 totals = {}

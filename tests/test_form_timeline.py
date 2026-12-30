@@ -223,8 +223,9 @@ class FormTimelineTests(unittest.TestCase):
                         interrupted = True
                         raise ProviderError('offline')
                     prior = payload['prior_characters'][0]['prior_form']
-                    outer.assertEqual((prior['base_form'], prior['name']), ('成年', '银翼'))
-                    outer.assertEqual(prior['temporary_forms'][0]['duration_hint'], '短时技能')
+                    outer.assertEqual(prior['name'], '银翼')
+                    outer.assertNotIn('base_form', prior)
+                    outer.assertNotIn('temporary_forms', prior)
                 elif n == 4:
                     rows = [event('c4p1', 'exit', '银翼', quote='双翼消散')]
                 scenes = [scene(chapter['paragraphs'][-1]['id'])] if n != 2 else []
