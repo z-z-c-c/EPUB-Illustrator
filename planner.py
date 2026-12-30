@@ -142,7 +142,7 @@ OBSERVATION_EXAMPLE = (
 CLOTHING_RULES = (
     'Record distinctive clothing/accessories explicitly worn at the observation anchor, even outside scenes. '
     'Keep the same name and identity kind. Clothes-only observations may leave appearance empty. Ignore imagined '
-    'or unworn items. Report each once (up to 12 per character per request), briefly, without names. '
+    'or unworn items. Report each once, briefly, without names. '
     'Use these clothing group IDs and definitions: '
     + ' '.join(f'{group["id"]}: {group["description"]}' for group in wardrobe.DEFAULT_GROUPS
                if group['id'] != 'hairstyle') + ' Omit clothes where the source has no suitable evidence. '
@@ -193,7 +193,6 @@ def extraction_instructions(payload):
     if payload.get('analysis_version') == ANALYSIS_VERSION:
         rules = (novel_analysis.CANDIDATES
                  + CLOTHING_RULES.replace('Keep the same name and identity kind. ', '')
-                                 .replace(' (up to 12 per character per request)', '')
                  + EXTRACTION_ADDENDUM.replace('both cast and observations', 'observations')
                  + QUOTA_RULES.replace('A group with a zero target can still contribute observations.',
                                        'Do not select candidates for groups with zero target.')

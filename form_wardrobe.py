@@ -140,12 +140,22 @@ def resolve(forms, path):
     result['required_groups'] = [gid for gid in result['required_groups'] if gid not in blocked['group']]
     result['items'] = [i for i in result['items']
                        if i['id'] not in blocked['item'] and i['group'] not in blocked['group']]
+    signatures = {}
     for item in result['items']:
         item.setdefault('source', 'original' if item.get('original_id') else 'user')
+        # Only disambiguate copies. Preserve the released single-card format.
+        if item.get('prompt'):
+            prior = signatures.setdefault(wardrobe.item_signature(item), item)
+            if prior is not item:
+                for row in (prior, item):
+                    row['source_form'] = owners['item'][row['id']]
     available = {i['id'] for i in result['items']}
     result['outfits'] = [o for o in result['outfits']
                          if o['id'] not in blocked['outfit'] and available.issuperset(o['item_ids'])]
-    return {'closet': result, 'owners': owners, 'enabled_by': enabled, 'unavailable_required': missing}
+    settings = {field: next((k for k in path if field in forms[k].get('wardrobe', {})), None)
+                for field in ('mode', 'required_groups')}
+    return {'closet': result, 'owners': owners, 'enabled_by': enabled, 'unavailable_required': missing,
+            'settings': settings}
 
 
 def _new_ids(closet):
@@ -184,10 +194,19 @@ def remap(closet, mapping, removed=None):
 def copy_root(closet):
     result = deepcopy(closet)
     result['enabled_here'] = result.pop('enabled')
+    # Identical pieces from separate ancestors now share a single independent owner.
+    kept = {}
+    aliases = {}
+    for item in result['items']:
+        signature = wardrobe.item_signature(item)
+        aliases[item['id']] = kept.setdefault(signature, item)['id']
+    result['items'] = list(kept.values())
+    for outfit in result['outfits']:
+        outfit['item_ids'] = [aliases[i] for i in outfit['item_ids']]
     remap(result, _new_ids(result))
     for item in result['items']:
         item['source'] = 'user'
-        for field in ('original_id', 'anchor', 'anchors'):
+        for field in ('original_id', 'anchor', 'anchors', 'source_form'):
             item.pop(field, None)
     return result
 
@@ -200,6 +219,8 @@ def transfer(source, forms, branch, removed):
     if source.get('original_clothes'):
         child['original_clothes'] = deepcopy(source['original_clothes']) + child.get('original_clothes', [])
     if not old:
+        for key in branch:
+            remap(forms[key].get('wardrobe', {}), mapping, removed)
         return mapping
     local = child.setdefault('wardrobe', {})
     for collection in KINDS.values():
@@ -220,3 +241,297 @@ def transfer(source, forms, branch, removed):
             if row.get('group') in mapping['group']:
                 row['group'] = mapping['group'][row['group']]
     return mapping
+
+
+def path_to_root(forms, fid):
+    path = []
+    while fid is not None:
+        path.append(fid)
+        fid = forms[fid].get('parent_id')
+    return path
+
+
+def _rules(closet, kind, rid, deny):
+    rule = {'kind': kind, 'id': rid}
+    if deny:
+        if rule not in closet.setdefault('deny', []):
+            closet['deny'].append(rule)
+    elif rule in closet.get('deny', []):
+        closet['deny'].remove(rule)
+
+
+def set_rule(forms, fid, kind, rid, deny):
+    path = path_to_root(forms, fid)
+    info = resolve(forms, path)
+    if kind == 'source':
+        if rid not in path[1:]:
+            raise ValueError('只能否决祖先形态的衣柜。')
+    else:
+        resource = 'outfit' if kind == 'outfit_items' else kind
+        owner = info['owners'].get(resource, {}).get(rid)
+        if not owner or (owner == fid and deny):
+            raise ValueError('只能否决继承的服装组、散件或套装。')
+    _rules(forms[fid].setdefault('wardrobe', {}), kind, rid, deny)
+
+
+def _delete(forms, removed):
+    """Remove real dependencies across all branches. A local veto never calls this."""
+    for node in forms.values():
+        closet = node.get('wardrobe', {})
+        removed['item'].update(i['id'] for i in closet.get('items', []) if i['group'] in removed['group'])
+    for node in forms.values():
+        closet = node.get('wardrobe', {})
+        removed['outfit'].update(o['id'] for o in closet.get('outfits', [])
+                                 if removed['item'].intersection(o['item_ids']))
+    for node in forms.values():
+        closet = node.get('wardrobe', {})
+        for kind, collection in KINDS.items():
+            if collection in closet:
+                closet[collection] = [r for r in closet[collection] if r['id'] not in removed[kind]]
+        for group in closet.get('groups', []):
+            if 'conflicts' in group:
+                group['conflicts'] = [g for g in group['conflicts'] if g not in removed['group']]
+        if 'required_groups' in closet:
+            closet['required_groups'] = [g for g in closet['required_groups'] if g not in removed['group']]
+        if 'deny' in closet:
+            closet['deny'] = [r for r in closet['deny'] if r['id'] not in removed.get(
+                'outfit' if r['kind'] == 'outfit_items' else r['kind'], ())]
+
+
+def remove(forms, fid, kind, rid):
+    info = resolve(forms, path_to_root(forms, fid))
+    if kind not in KINDS or rid not in info['owners'][kind]:
+        raise ValueError('要删除的衣柜资源不存在。')
+    removed = {k: set() for k in KINDS}
+    removed[kind].add(rid)
+    _delete(forms, removed)
+
+
+def write_effective(forms, fid, value):
+    """Split an edited effective closet back into its owners without materializing inheritance."""
+    path = path_to_root(forms, fid)
+    info = resolve(forms, path)
+    old, owners = info['closet'], info['owners']
+    if not isinstance(value, dict) or type(value.get('enabled')) is not bool:
+        raise ValueError('衣柜开关无效。')
+    # Drafts can temporarily have no complete outfit. Validate the final mode at save.
+    submitted = deepcopy(value)
+    for item in _rows(submitted, 'items'):
+        item['source_form'] = owners['item'].get(item.get('id'), fid)
+    clean = wardrobe.clean(dict(submitted, enabled=False), [])
+    for item in clean['items']:
+        item.pop('source_form', None)
+    local = forms[fid].setdefault('wardrobe', {})
+    if value['enabled'] != old['enabled']:
+        local['enabled_here'] = value['enabled']
+    for setting in ('mode', 'required_groups'):
+        if clean[setting] != old[setting]:
+            local[setting] = clean[setting]
+            if setting == 'required_groups':
+                local[setting] = sorted(set(local[setting] + info['unavailable_required']))
+
+    removed = {k: set() for k in KINDS}
+    visible = {kind: {r['id'] for r in old[collection]} for kind, collection in KINDS.items()}
+    # Store conflicts on the deeper group so ancestors never reference children.
+    incoming = {g['id']: g for g in clean['groups']}
+    levels = {k: i for i, k in enumerate(path)}
+    # When a child edits an inherited outfit, its newly created pieces belong
+    # to the outfit's owner. Never make a parent depend on an existing child item.
+    destinations = {kind: dict(table) for kind, table in owners.items()}
+    def require(kind, rid, owner):
+        current = destinations[kind].get(rid, fid)
+        if levels[current] < levels[owner]:
+            if rid in owners[kind]:
+                raise ValueError('来源套装不能引用后代自有的散件或服装组，请在本形态新建套装。')
+            destinations[kind][rid] = owner
+
+    for outfit in clean['outfits']:
+        owner = owners['outfit'].get(outfit['id'], fid)
+        for item in outfit['item_ids']:
+            require('item', item, owner)
+    for item in clean['items']:
+        if item['group'] not in wardrobe.DEFAULT_IDS:
+            require('group', item['group'], destinations['item'].get(item['id'], fid))
+    for gid, group in incoming.items():
+        for other in list(group['conflicts']):
+            if other in incoming and levels[destinations['group'].get(other, fid)] < levels[destinations['group'].get(gid, fid)]:
+                group['conflicts'].remove(other)
+                if gid not in incoming[other]['conflicts']:
+                    incoming[other]['conflicts'].append(gid)
+    for kind, collection in KINDS.items():
+        previous = {r['id']: r for r in old[collection]}
+        rows = {r['id']: r for r in clean[collection]}
+        removed[kind] = previous.keys() - rows.keys()
+        for rid, row in rows.items():
+            if rid not in previous:
+                if rid in owners[kind]:
+                    raise ValueError('隐藏的资源不能作为新条目覆盖。')
+                target_id = destinations[kind].get(rid, fid)
+                forms[target_id].setdefault('wardrobe', {}).setdefault(collection, []).append(row)
+                continue
+            owner = forms[owners[kind][rid]]['wardrobe']
+            if kind == 'item' and all(row[k] == previous[rid][k] for k in ('group', 'prompt')):
+                continue
+            if row == previous[rid]:
+                continue
+            target = next(r for r in owner[collection] if r['id'] == rid)
+            if kind == 'group':
+                hidden = set(target.get('conflicts', [])) - visible['group'] - wardrobe.DEFAULT_IDS
+                row['conflicts'] = sorted(hidden.union(row['conflicts']))
+            # Keep original_id and evidence attached even when a user edits the description.
+            if kind == 'item' and target.get('source') == 'original':
+                target.setdefault('original_id', rid)
+            target.update(row)
+    if any(removed.values()):
+        _delete(forms, removed)
+
+
+def restore_originals(forms):
+    """Repopulate only live owners. Never copy evidence into an unrelated branch."""
+    used = {r['id'] for node in forms.values() for collection in ('items', 'groups')
+            for r in node.get('wardrobe', {}).get(collection, [])}
+    order = sorted((k for k in forms if forms[k].get('original_clothes')),
+                   key=lambda k: len(path_to_root(forms, k)))
+    for fid in order:
+        local = forms[fid].setdefault('wardrobe', {})
+        path = path_to_root(forms, fid)
+        groups = {g['id']: g for g in wardrobe.DEFAULT_GROUPS}
+        for owner in reversed(path):
+            groups.update({g['id']: g for g in forms[owner].get('wardrobe', {}).get('groups', [])})
+        names = {wardrobe.group_name_key(g['label']): gid for gid, g in groups.items()}
+        items = local.setdefault('items', [])
+        linked = {i.get('original_id', i['id']): i for i in items}
+        signatures = {wardrobe.item_signature(i): i for i in items}
+        created = set()
+        pairs = []
+        for original in forms[fid]['original_clothes']:
+            oid = original['original_id']
+            gid = original['group']
+            item = linked.get(oid)
+            if gid not in groups:
+                label = original.get('group_label')
+                if not label:
+                    raise ValueError('原作服装缺少自定义组名。')
+                key = wardrobe.group_name_key(label)
+                gid = names.get(key)
+                if not gid:
+                    gid = original['group'] if original['group'] not in used else 'custom-' + uuid4().hex
+                    group = dict(id=gid, label=label, conflicts=[])
+                    local.setdefault('groups', []).append(group)
+                    groups[gid] = group
+                    names[key] = gid
+                    created.add(gid)
+                    used.add(gid)
+            if gid in created:
+                pairs.extend((gid, label) for label in original.get('group_conflicts', []))
+            signature = wardrobe.item_signature(dict(group=gid, prompt=original['prompt']))
+            if item is None:
+                item = signatures.get(signature)
+                if item is not None:
+                    item.setdefault('original_id', oid)
+                    continue
+                rid = oid if oid not in used else uuid4().hex
+                item = dict(id=rid, original_id=oid)
+                items.append(item)
+                used.add(rid)
+            elif wardrobe.item_signature(item) == signature and item.get('source') == 'user':
+                continue
+            elif signatures.get(signature, item) is not item:
+                # A hand-made duplicate should remain intact.
+                continue
+            elif 'prompt' in item:
+                signatures.pop(wardrobe.item_signature(item), None)
+            item.update(group=gid, prompt=original['prompt'], source='original', anchor=original['anchor'],
+                        original_id=oid)
+            signatures[signature] = item
+            linked[oid] = item
+        for gid, label in pairs:
+            other = names.get(wardrobe.group_name_key(label), label if label in groups else None)
+            if other and other != gid and other not in groups[gid]['conflicts']:
+                groups[gid]['conflicts'].append(other)
+
+
+def check_outfits(tree, forms, *, saving=False):
+    for fid, node in forms.items():
+        info = tree.wardrobe(fid)
+        closet = info['closet']
+        if saving and closet['enabled'] and closet['mode'] == 'ai_outfit' and not closet['outfits']:
+            raise ValueError(f"「{node['name']}」没有可用套装，请解除否决、补齐套装或切换选衣方式。")
+        definitions = wardrobe.groups(closet)
+        for resources, label, kind in ((definitions.values(), 'label', '服装组'), (closet['outfits'], 'name', '套装')):
+            names = set()
+            for row in resources:
+                name = wardrobe.group_name_key(row[label])
+                if name in names:
+                    raise ValueError(f"「{node['name']}」的{kind}重名，请先修改「{row[label]}」的名称。")
+                names.add(name)
+        for look in wardrobe.outfit_looks(closet).values():
+            try:
+                wardrobe.validate_set(look['items'], definitions)
+            except ValueError as error:
+                raise ValueError(f"「{node['name']}」的套装「{look['outfit_name']}」无效。{error}") from None
+
+
+def edit(tree, op):
+    data = tree.dump()
+    forms, fid, action = data['forms'], op['id'], op['action']
+    node = forms[fid]
+    value = op.get('value')
+    field = op.get('field')
+    if action == 'wardrobe':
+        write_effective(forms, fid, value)
+    elif action == 'collect':
+        restore_originals(forms)
+    elif action == 'deny':
+        if type(value) is not bool:
+            raise ValueError('否决状态必须是布尔值。')
+        set_rule(forms, fid, field, op['trait'], value)
+    elif action == 'delete_resource':
+        remove(forms, fid, field, op['trait'])
+    elif action == 'closet_setting':
+        if field == 'enabled_here' and type(value) is bool:
+            node.setdefault('wardrobe', {})[field] = value
+        elif field in ('mode', 'required_groups'):
+            if value == 'inherit':
+                node.get('wardrobe', {}).pop(field, None)
+            elif value == 'local':
+                node.setdefault('wardrobe', {})[field] = tree.wardrobe(fid)['closet'][field]
+            else:
+                raise ValueError('选衣设置无效。')
+        elif field == 'clothing_policy' and value == 'inherit':
+            node.pop(field, None)
+        else:
+            raise ValueError('未知的衣柜设置。')
+    elif action == 'copy_closet':
+        if value == fid:
+            raise ValueError('请选择其他形态的衣柜。')
+        source = tree.wardrobe(value)['closet']
+        target = tree.wardrobe(fid)['closet']
+        # A copy into an ancestor will also be visible on its donor branch.
+        descendants = [n.get('wardrobe', {}) for k, n in forms.items()
+                       if k != fid and fid in path_to_root(forms, k)]
+        copied = wardrobe.copy_preview(source, target, [], shared=True, reserved=descendants)
+        if copied['changed']:
+            write_effective(forms, fid, copied['wardrobe'])
+    else:
+        raise ValueError('未知衣柜操作。')
+    updated = tree._updated(data)
+    check_outfits(updated, forms)
+    return updated
+
+
+def valid_look(look, closet):
+    if not look:
+        return True
+    selected = look.get('item_ids', [])
+    if look.get('outfit_id'):
+        outfit = next((o for o in closet['outfits'] if o['id'] == look['outfit_id']), None)
+        if not outfit or set(outfit['item_ids']) != set(selected):
+            return False
+    by_id = {i['id']: i for i in closet['items']}
+    by_id.update({i['id']: i for i in look.get('items', []) if i.get('source') == 'temporary'})
+    try:
+        wardrobe.validate_set([by_id[i] for i in selected], wardrobe.groups(closet))
+    except (KeyError, ValueError):
+        return False
+    return True

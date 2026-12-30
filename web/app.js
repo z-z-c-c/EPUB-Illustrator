@@ -2658,6 +2658,7 @@ $('merge-form').addEventListener('submit', (event) => {
     const targetVersion = shape.disabled ? undefined : shape.value.slice(2);
     const targetForm = shape.disabled ? '' : ' · ' + [!$('merge-form-group').disabled &&
       $('merge-form-group').selectedOptions[0]?.textContent, shape.selectedOptions[0]?.textContent].filter(Boolean).join(' / ');
+    if (!$('card-review').hidden) await Promise.all([...$('card-editors').children].map(e => e.waitForTree?.()));
     const cards = $('card-review').hidden ? {} : cardChanges();
     try {
       const path = route(id, 'merge-characters');
@@ -2787,6 +2788,7 @@ $('supplement-scenes').addEventListener('click', () => action(async () => {
   feedback.classList.remove('error');
   feedback.textContent = '正在提交补提取任务…';
   try {
+    await Promise.all([...$('card-editors').children].map(e => e.waitForTree?.()));
     await http(route(id, 'supplement'), {key, cards: cardChanges()});
     await openProject(id);
   } catch (error) {

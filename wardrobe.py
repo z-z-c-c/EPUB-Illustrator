@@ -86,8 +86,8 @@ def clean(value, originals):
         raise ValueError('衣柜开关或选择方式无效。')
     custom = value.get('groups')
     items = value.get('items')
-    if not isinstance(custom, list) or len(custom) > 16 or not isinstance(items, list) or len(items) > 120:
-        raise ValueError('每张角色卡最多支持 16 个自定义组和 120 个衣柜条目。')
+    if not isinstance(custom, list) or not isinstance(items, list):
+        raise ValueError('自定义服装组和衣柜条目必须是列表。')
 
     custom_groups = []
     group_ids = set(DEFAULT_IDS)
@@ -130,11 +130,17 @@ def clean(value, originals):
             raise ValueError(f'「{label}」的服装描述不能为空。')
         prompt = prompt.strip()
         signature = item_signature({'group': group, 'prompt': prompt})
+        source_form = item.get('source_form')
+        if source_form is not None and not isinstance(source_form, str):
+            raise ValueError('单品来源形态无效。')
+        signature = (source_form, signature)
         if signature in descriptions:
             raise ValueError(f'同一组有重复条目「{prompt}」。')
         descriptions.add(signature)
         ids.add(item_id)
         entry = {'id': item_id, 'group': group, 'prompt': prompt, 'source': 'user'}
+        if source_form is not None:
+            entry['source_form'] = source_form
         original_id = item.get('original_id', item_id)
         if not isinstance(original_id, str):
             raise ValueError('原作服装引用无效。')
@@ -162,12 +168,17 @@ def clean(value, originals):
             'groups': custom_groups, 'items': entries, 'outfits': outfits}
 
 
-def copy_preview(source, target, originals):
+def copy_preview(source, target, originals, *, shared=False, reserved=()):
     source, target = clean(source, originals), clean(target, originals)
     remap_groups = {key: key for key in DEFAULT_IDS}
     remap_groups.update({group['id']: 'custom-' + uuid.uuid4().hex for group in source['groups']})
+    common = {group['id'] for group in target['groups']} if shared else set()
+    remap_groups.update({gid: gid for gid in common})
     group_labels = {group_name_key(group['label']) for group in groups(target).values()}
     outfit_names = {group_name_key(outfit['name']) for outfit in target['outfits']}
+    for branch in reserved:
+        group_labels.update(group_name_key(row['label']) for row in branch.get('groups', []))
+        outfit_names.update(group_name_key(row['name']) for row in branch.get('outfits', []))
     renamed = []
 
     def copy_name(name, used, kind):
@@ -184,7 +195,7 @@ def copy_preview(source, target, originals):
     additions = [
         {'id': remap_groups[group['id']], 'label': copy_name(group['label'], group_labels, '服装组'),
          'conflicts': [remap_groups[key] for key in group['conflicts']]}
-        for group in source['groups']
+        for group in source['groups'] if group['id'] not in common
     ]
     items = list(target['items'])
     signatures = {item_signature(item): item['id'] for item in items}
@@ -198,6 +209,7 @@ def copy_preview(source, target, originals):
             reused.append(item['prompt'])
             continue
         copied['id'] = uuid.uuid4().hex
+        copied.pop('source_form', None)
         if item['source'] == 'original':
             copied['original_id'] = item.get('original_id', item['id'])
         items.append(copied)
@@ -493,7 +505,7 @@ def manual_looks(scene, cards, changes, *, slot_cards=None):
                 raise ValueError('场景搭配包含不存在的套装。')
             looks[key] = {'mode': 'manual', **outfits[outfit_id]}
             continue
-        if not isinstance(requested, list) or len(requested) > len(DEFAULT_GROUPS) + 16:
+        if not isinstance(requested, list):
             raise ValueError('场景搭配格式无效。')
         definitions = groups(closet)
         base = looks.get(key, {}) if closet['enabled'] else looks.get(key, scene.get('clothing', {}).get(key, {}))
@@ -565,7 +577,7 @@ def merge_originals(*lists):
                 for label in item['group_conflicts']:
                     conflicts.setdefault(group_name_key(label), label)
     result = []
-    # Keep group-level suggestions with the first item so deduplication and later item limits retain them.
+    # Preserve group-level suggestions when deduplicating items.
     for item in items.values():
         conflicts = conflicts_by_group.pop(item['group'], None)
         if conflicts or 'group_conflicts' in item:

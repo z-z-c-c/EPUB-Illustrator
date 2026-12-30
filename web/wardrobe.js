@@ -256,11 +256,13 @@ function openWardrobeImport(actions, trigger) {
 function buildWardrobeEditor(card, defaults, importOptions) {
   const draft = structuredClone({ ...blankWardrobe(), ...card.wardrobe });
   const panel = element('section', undefined, 'wardrobe-editor');
+  const tree = card.treeCloset;
   const toggle = element('input');
   toggle.type = 'checkbox';
   toggle.checked = draft.enabled;
   const toggleLabel = element('label');
   toggleLabel.append(toggle, ' 自定义服装与发型');
+  if (tree) toggleLabel.hidden = true;
   const body = element('div', undefined, 'wardrobe-body');
   body.hidden = !draft.enabled;
   toggle.addEventListener('change', () => { draft.enabled = toggle.checked; body.hidden = !toggle.checked; });
@@ -321,7 +323,6 @@ function buildWardrobeEditor(card, defaults, importOptions) {
 
   function mergeOriginals(items) {
     const existing = new Set(draft.items.map(signature));
-    const capacity = 120 - draft.items.filter((item) => item.prompt.trim()).length;
     const groupKey = (name) => name.normalize('NFKC').trim().toLowerCase().replace(/\s+/g, ' ');
     const groups = new Map([...defaults, ...draft.groups].map((group) => [group.id, group]));
     const names = new Map([...groups.values()].map((group) => [groupKey(group.label), group]));
@@ -336,7 +337,7 @@ function buildWardrobeEditor(card, defaults, importOptions) {
       let group = findGroup(item);
       const description = signature({ ...item, group: group?.id || item.group });
       if (existing.has(description)) continue;
-      if (added >= capacity || (!group && (!key || draft.groups.length >= 16))) {
+      if (!group && !key) {
         remaining += 1;
         continue;
       }
@@ -467,6 +468,7 @@ function buildWardrobeEditor(card, defaults, importOptions) {
   }
 
   function deleteOutfitItem(item, outfit, group) {
+    if (tree?.saved('item', item.id)) return tree.remove('item', item.id);
     const index = draft.items.indexOf(item);
     if (index < 0) return;
     const using = draft.outfits.filter((row) => row.item_ids.includes(item.id));
@@ -546,6 +548,7 @@ function buildWardrobeEditor(card, defaults, importOptions) {
 
   const clearWardrobe = wardrobeButton('清空此角色衣柜', () => {
     if (!draft.items.length && !draft.outfits.length) return;
+    if (tree && !window.confirm('将从来源清空当前可用的散件和套装，其他继承这些服装的形态也会受影响。继续？')) return;
     readDraft(true);
     const outfitMode = draft.mode === 'ai_outfit';
     clearedWardrobe = {
@@ -820,7 +823,7 @@ function buildWardrobeEditor(card, defaults, importOptions) {
     } else if (!remaining) {
       messages.push('已提取的原作单品都在衣柜里。');
     }
-    if (remaining) messages.push(`已达衣柜条目或分组上限，还有 ${remaining} 件未加入。`);
+    if (remaining) messages.push(`有 ${remaining} 件缺少有效分组，未加入衣柜。`);
     if (existingPairs.length) messages.push(`${existingPairs.join('、')}涉及已有组，可在「与其他组互斥」确认。`);
     if (unmatched.length) messages.push(`${unmatched.join('、')}尚有服装组未匹配，已保留互斥建议。`);
     feedback.textContent = messages.join(' ');
@@ -830,7 +833,9 @@ function buildWardrobeEditor(card, defaults, importOptions) {
     drawGroups();
     groupList.lastElementChild.querySelector('input[type="text"]').focus();
   });
-  controls.append(wardrobeLabel('选衣方式', mode), collect, addGroup);
+  controls.append(wardrobeLabel('选衣方式', mode));
+  if (!tree) controls.append(collect);
+  controls.append(addGroup);
   if (importOptions) {
     const importButton = wardrobeButton('批量导入服装', () => {
       openWardrobeImport({
@@ -850,6 +855,7 @@ function buildWardrobeEditor(card, defaults, importOptions) {
     });
     controls.append(importButton);
   }
+  if (tree) clearWardrobe.textContent = '从来源清空可用衣物';
   controls.append(clearWardrobe);
   const outfits = element('details', undefined, 'wardrobe-group');
   const outfitHeading = element('summary');
@@ -890,8 +896,13 @@ function buildWardrobeEditor(card, defaults, importOptions) {
       });
       const notes = wardrobeField('textarea', outfit.notes, '', (value) => { outfit.notes = value; });
       const fields = element('div', undefined, 'outfit-fields');
-      section.append(heading, wardrobeLabel('套装名称', name), wardrobeLabel('适用场景（可选）', notes),
-        outfitGroupCreator(outfit), fields, wardrobeButton('删除套装', () => confirmOutfitDelete(outfit)));
+      section.append(heading);
+      if (tree) section.append(tree.tools('outfit', outfit.id));
+      section.append(wardrobeLabel('套装名称', name), wardrobeLabel('适用场景（可选）', notes),
+        outfitGroupCreator(outfit), fields);
+      if (!tree?.saved('outfit', outfit.id)) {
+        section.append(wardrobeButton('删除套装', () => confirmOutfitDelete(outfit)));
+      }
       const controls = new Map();
       function updateConflicts() {
         const selectedGroups = new Set(draft.items.filter((item) => outfit.item_ids.includes(item.id))
@@ -957,7 +968,9 @@ function buildWardrobeEditor(card, defaults, importOptions) {
           for (const row of draft.groups) row.conflicts = row.conflicts.filter((id) => id !== group.id);
           drawGroups();
         });
-        settings.append(wardrobeLabel('组名', label), remove);
+        settings.append(wardrobeLabel('组名', label));
+        if (tree) settings.append(tree.tools('group', group.id));
+        if (!tree?.saved('group', group.id)) settings.append(remove);
         const conflicts = element('details');
         conflicts.append(element('summary', '与其他组互斥'));
         const checkboxes = element('div', undefined, 'wardrobe-conflicts');
@@ -1007,18 +1020,20 @@ function buildWardrobeEditor(card, defaults, importOptions) {
               for (const control of outfitControls.get(group.id) || []) control.refresh();
             });
             input.setAttribute('aria-label', (group.label || '自定义组') + '描述');
-            row.append(input, wardrobeButton('删除', () => {
+            row.append(input);
+            if (tree) row.append(tree.tools('item', item.id));
+            if (!tree?.saved('item', item.id)) row.append(wardrobeButton('删除', () => {
               if (!canRemove([item])) return;
               draft.items = draft.items.filter((entry) => entry !== item);
               drawGroups();
             }));
-            if (item.source === 'original') row.append(element('span', '原作 · ' + item.anchor, 'hint'));
+            if (item.source === 'original') row.append(element('span', '原作 · ' + item.anchor, 'hint original-label'));
             itemRows.set(item.id, row);
             section.insertBefore(row, addItem);
           }
           const field = row.querySelector('textarea');
           if (field.value !== item.prompt) field.value = item.prompt;
-          if (item.source !== 'original') row.querySelector('span')?.remove();
+          if (item.source !== 'original') row.querySelector('.original-label')?.remove();
         }
       }
       wardrobeViews.set(group.id, syncItems);

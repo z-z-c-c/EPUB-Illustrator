@@ -567,9 +567,15 @@ class TextAPI:
             try:
                 return send(self.url, body, self.key, local=self.local, timeout=timeout), json_mode
             except ProviderError as error:
+                detail = str(error).lower()
+                if error.status in {400, 413, 422} and any(marker in detail for marker in (
+                        'context_length_exceeded', 'maximum context length', 'context window exceeded',
+                        'input is too long', 'prompt is too long', '上下文长度超限')):
+                    raise ProviderError(f'本次请求超过模型上下文上限。请缩小批次或使用更大上下文的模型。{error}',
+                                        error.status, headers=error.headers, response_body=error.response_body,
+                                        response_truncated=error.response_truncated) from None
                 if error.status not in {400, 422}:
                     raise
-                detail = str(error).lower()
                 if 'max_tokens' in body and 'max_tokens' in detail and 'max_completion_tokens' in detail:
                     self.token_field = 'max_completion_tokens'
                     body = {**body, 'max_completion_tokens': body['max_tokens']}

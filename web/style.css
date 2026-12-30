@@ -342,3 +342,14 @@ summary { cursor: pointer; font-weight: 650; }
   .tree-source { justify-self: end; }
   .tree-assignment, #card-review .tree-assignment { grid-template-columns: 1fr; }
 }
+
+.tree-closet { display: grid; gap: 10px; padding: 14px; border: 1px solid var(--border); border-radius: 10px; background: #f7f8f2; min-width: 0; }
+.tree-closet-line { display: flex; align-items: center; flex-wrap: wrap; gap: 7px; min-width: 0; font-size: 14px; }
+.tree-closet-line > .tree-closet-line { padding-right: 9px; border-right: 1px solid var(--border); }
+.tree-closet-line select { max-width: min(300px, 100%); }
+.tree-closet-line button, .tree-closet-line select { padding: 6px 9px; font-size: 13px; }
+.tree-closet-line .closet-origin { color: hsl(var(--tone) 48% 26%); background: hsl(var(--tone) 40% 94%); border-color: hsl(var(--tone) 32% 80%); overflow-wrap: anywhere; }
+.tree-closet-line .closet-origin:hover { outline: 1px solid currentColor; }
+.tree-editor .wardrobe-item { flex-wrap: wrap; }
+.tree-editor .wardrobe-body { margin-top: 0; }
+.tree-editor .wardrobe-group > .tree-closet-line { margin: 8px 0; }

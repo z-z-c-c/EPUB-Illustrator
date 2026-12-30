@@ -7,6 +7,7 @@ import re
 from time import monotonic
 from uuid import uuid4
 
+import form_wardrobe
 import planner
 import tree_cards
 import wardrobe
@@ -116,7 +117,9 @@ def _view(draft, token=None):
     for fid, node in forms.items():
         node['resolved'] = profile = tree.resolve(fid)
         node['scene_count'] = len(members[fid])
-        node['effective_wardrobe'] = tree.card(fid)['wardrobe']
+        info = tree.wardrobe(fid)
+        node['effective_wardrobe'] = info.pop('closet')
+        node['wardrobe_info'] = info
         for section in SECTIONS:
             for trait, row in profile[section].items():
                 source = (row['source'], section, trait)
@@ -196,19 +199,15 @@ def _change(tree, op):
         return tree.convert_trait(fid, op.get('trait'), private=op.get('private') is True), fid
     if action == 'remove':
         return tree.remove_trait(fid, op.get('trait')), fid
-    if action in ('policy', 'wardrobe'):
+    if action == 'policy':
         data = tree.dump()
-        node = data['forms'][fid]
-        if action == 'policy':
-            field = op.get('field')
-            if field not in ('subject_kind', 'form_kind', 'clothing_policy'):
-                raise ValueError('无效的形态设置。')
-            node[field] = op.get('value')
-        else:
-            closet = wardrobe.clean(op.get('value'), node.get('original_clothes', []))
-            closet['enabled_here'] = closet.pop('enabled')
-            node['wardrobe'] = {**node.get('wardrobe', {}), **closet}
+        field = op.get('field')
+        if field not in ('subject_kind', 'form_kind', 'clothing_policy'):
+            raise ValueError('无效的形态设置。')
+        data['forms'][fid][field] = op.get('value')
         return tree._updated(data), fid
+    if action in ('wardrobe', 'collect', 'deny', 'delete_resource', 'closet_setting', 'copy_closet'):
+        return form_wardrobe.edit(tree, op), fid
     raise ValueError('不支持该形态操作。')
 
 def _restore(card, tree, scenes):
@@ -299,6 +298,29 @@ def _plan(card, tree, scenes, op):
                                                 for k, v in after.dump()['forms'].items()})
 
 
+def _closet_preview(before, after, scenes):
+    forms = before.dump()['forms']
+    affected, lost, invalid = [], [], []
+    changed = {}
+    for fid, node in forms.items():
+        old, new = before.wardrobe(fid)['closet'], after.wardrobe(fid)['closet']
+        if old == new:
+            continue
+        affected.append(node['name'])
+        remaining = {o['id'] for o in new['outfits']}
+        lost.extend(node['name'] + ' · ' + o['name'] for o in old['outfits'] if o['id'] not in remaining)
+        changed[fid] = (old, new)
+    for scene in scenes:
+        for slot in scene['slots']:
+            fid, look = _current(slot), slot.get('look')
+            if not look or fid not in changed:
+                continue
+            old, new = changed[fid]
+            if (old['enabled'] and not new['enabled']) or not form_wardrobe.valid_look(look, new):
+                invalid.append(scene['title'] + ' · ' + slot['slot_id'])
+    return dict(affected=affected, outfits=lost, invalid=invalid, changed=before is not after)
+
+
 def request(state, body):
     key = body.get('character')
     if not isinstance(key, str) or key not in state['cards']:
@@ -326,6 +348,10 @@ def request(state, body):
                 focus = op.get('id') or tree.default
             else:
                 tree, focus = _change(tree, op)
+                if op.get('preview'):
+                    if action not in ('wardrobe', 'collect', 'deny', 'delete_resource', 'closet_setting', 'copy_closet'):
+                        raise ValueError('不支持的衣柜预览。')
+                    return _closet_preview(draft.tree, tree, scenes)
             if tree is draft.tree and scenes == draft.scenes:
                 return dict(_view(draft, body.get('draft')), focus=focus)
             history.append((draft.tree, draft.scenes, op.get('id') or draft.tree.default))
@@ -363,6 +389,7 @@ def commit(state, key, change):
     old_forms = {ref: _current(slot) for ref, slot in _slots(original)}
     if data == old and original == draft.scenes and tag.strip() == (card.get('override') or {}).get('tag', ''):
         return False
+    form_wardrobe.check_outfits(tree, data['forms'], saving=True)
     data['revision'] += 1
     updated = deepcopy(card)
     updated.setdefault('initial_form_tree', old)
@@ -391,16 +418,29 @@ def commit(state, key, change):
             if old_forms[sid, slot] != fid:
                 for field in ('cast_form_pending', 'cast_form_fallback', 'cast_form_evidence'):
                     scene.get(field, {}).pop(slot, None)
+            closet = tree.card(fid)['wardrobe']
+            previous_card = planner.card_for_scene(previous, slot, key, state['cards'])
+            previous_closet = previous_card['wardrobe']
+            if (closet != previous_closet or
+                    tree.resolve(fid)['clothing_policy'] != planner.card_profile(previous_card)['clothing_policy']):
+                scene['refresh_form_wardrobe'] = True
+                if not scene.get('clothing', {}).get(slot, {}).get('manual'):
+                    scene.get('clothing', {}).pop(slot, None)
             if 'look' not in row and 'invalidated_look' not in row:
                 continue
-            closet = tree.card(fid)['wardrobe']
             look = deepcopy(row.get('look'))
-            if not look or not _update_look(look, closet, None):
+            if (not look or (previous_closet.get('enabled') and not closet['enabled'])
+                    or not form_wardrobe.valid_look(look, closet)):
+                for field in ('manual_wardrobe_adjustments', 'wardrobe_adjustments', 'hidden_wardrobe'):
+                    scene.get(field, {}).pop(slot, None)
                 scene.get('looks', {}).pop(slot, None)
                 scene['refresh_form_wardrobe'] = True
                 continue
             # A transfer can change the group ID as well as the item and outfit IDs.
             items = {item['id']: item for item in closet['items']}
+            items.update({i['id']: i for i in look.get('items', []) if i.get('source') == 'temporary'})
+            if look.get('outfit_id'):
+                look['outfit_name'] = wardrobe.outfit_looks(closet)[look['outfit_id']]['outfit_name']
             ids = look.pop('item_ids')
             remap = {item['id']: new for item, new in zip(look.get('items', []), ids)}
             look['items'] = [items[i] for i in ids]
