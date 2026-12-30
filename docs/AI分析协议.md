@@ -169,4 +169,4 @@ C2 有合法观察而未提供形态，程序补一个临时普通根，并在�
 
 全书汇总后，[tree_cards.py](../tree_cards.py) 按已审核的 `form_templates` 要求模型在每个角色的 `forms` 对象里按形态 ID 返回外貌。不能在建卡时重新合并、遗漏或更改节点。单个形态返回三色、体态、主体与形态类型、穿戴策略、特征及推断标记。`private_traits` 只在当前形态可见，`removed_traits` 停用指定的父特征，`trait_overrides` 按父特征原文替换。未变化的属性沿用父节点。
 
-`form_tree` 保存实际树、各形态的有效区间及原作资料。跨卡借身在全部卡片齐备后按来源角色与形态编号复制一次。初次绑定后保留 `initial_form_tree` 与以真实形态 ID 表示的 `initial_form_bindings`。旧界面和出图仍读取兼容投影，后续阶段再切换编辑写入路径。
+`form_tree` 保存实际树、各形态的有效区间及原作资料。跨卡借身在全部卡片齐备后按来源角色与形态编号复制一次。初次绑定后保留 `initial_form_tree` 与以真实形态 ID 表示的 `initial_form_bindings`。补提取只补充新幕和新形态，保留用户编辑及已有区间。简档中的 `unavailable_form_ids` 列出不可复用的历史编号。角色卡写入形态树，场景通过 `tree_bindings` 保存原绑定、替代和手动覆盖，`cast_versions` 对接出图。

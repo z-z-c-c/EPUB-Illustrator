@@ -393,6 +393,8 @@ def extraction_profile(profile, prior_form=None):
         entry['original_clothes'] = profile['original_clothes']
     if profile.get('appearance_versions'):
         entry['appearance_versions'] = profile['appearance_versions']
+    if profile.get('unavailable_form_ids'):
+        entry['unavailable_form_ids'] = profile['unavailable_form_ids']
     if profile.get('form_designs'):
         catalog = profile['form_designs']
         entry['form_designs'] = [{k: v for k, v in d.items() if k in (
@@ -2344,9 +2346,10 @@ def choose_prompts(api, scenes, book, cards, settings):
                         entry['wardrobe_reference'] = [{field: item[field] for field in ('group', 'prompt')}
                                                        for item in closet.get('items', [])]
             if entry['find_plot_items'] or entry.get('generate_clothing'):
+                owner = card['form_tree']['forms'][entry['form_id']] if 'form_id' in entry else card
                 entry['original_items_near_scene'] = [
                     {field: item[field] for field in ('anchor', 'group', 'group_label', 'prompt') if field in item}
-                    for item in card.get('original_clothes', []) if item['anchor'] in nearby]
+                    for item in owner.get('original_clothes', []) if item.get('anchor') in nearby]
             cast.append(entry)
         frames[scene_id] = {'title': scene['title'], 'brief': scene['summary'], 'anchor': scene['anchor'],
                             'passages': {**nearby, **context_quotes}, 'visual_context': context,

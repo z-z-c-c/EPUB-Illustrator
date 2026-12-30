@@ -42,13 +42,15 @@ class Forest:
             self.old[owner] = deepcopy(nodes)
             reserved = {name_key(d['form']) for d in nodes.values()}
             retired = {i for d in nodes.values() for i in d.get('merged_ids', [])}
+            if turn.scopes[owner] is None:
+                retired.update(turn.prior.get(name_key(person), {}).get('unavailable_form_ids', []))
             for fid, row in rows:
                 if 'parent_character_id' in row and row['parent_character_id'] != owner:
                     raise ValueError('A parent must belong to this character')
                 if row.get('parent_name') or 'group_id' in row:
                     raise ValueError('Use parent_id, never a parent label or group')
                 if fid in retired:
-                    raise ValueError(f'{fid} has been merged. Use a current form ID')
+                    raise ValueError(f'{fid} has been merged or retired. Use a current or fresh form ID')
                 previous = nodes.get(fid)
                 if catalog and owner not in turn.prior_ids:
                     prior = turn.prior.get(name_key(person), {}).get('prior_form', {})

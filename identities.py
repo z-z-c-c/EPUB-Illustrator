@@ -111,6 +111,8 @@ def add_profiles(profiles, result, positions):
                 *profile.get('appearance_versions', []), *labels]))
         if row.get('known_designs'):
             profile.setdefault('form_designs', {}).update(row['known_designs'])
+        if row.get('unavailable_form_ids'):
+            profile['unavailable_form_ids'] = row['unavailable_form_ids']
     for design in result.get('form_designs', ()):
         profile = profiles.get(name_key(design['name']))
         if not profile or profile['identity_kind'] != 'named':
@@ -146,6 +148,9 @@ def card_observations(scenes, cards):
     return [{'anchor': anchors[key], 'name': card['name'], 'aliases': card.get('aliases', []),
              'identity_kind': 'unnamed' if card.get('scope') else 'named',
              'known_designs': designs(card), 'independent_clone': card.get('independent_clone', False),
+             'unavailable_form_ids': [*card.get('form_tree', {}).get('retired_form_ids', []),
+                                      *(i for node in card.get('form_tree', {}).get('forms', {}).values()
+                                        for i in node.get('merged_ids', []))],
              'known_versions': [part['name'] for part in card.get('appearance_versions', {}).values()]
              + ([card['default_appearance_name']] if card.get('default_appearance_name') else [])}
             for key, card in cards.items() if key in anchors]
@@ -178,20 +183,31 @@ def reuse_cards(scenes, evidence, cards, *, matched_versions=None):
             remap[key] = next(iter(matches))
     conflicts = conflicting_targets(scenes, lambda key: remap.get(key, key))
     remap = {k: v for k, v in remap.items() if k == v or v not in conflicts}
+    # A separate clone or an ambiguous name may still share the existing dictionary key.
+    fresh = {}
+    reserved = set(cards) | set(evidence)
+    for key in evidence:
+        if key in cards and key not in remap:
+            n = 2
+            while f'{key} · {n}' in reserved:
+                n += 1
+            fresh[key] = f'{key} · {n}'
+            reserved.add(fresh[key])
+    targets = {**remap, **fresh}
     for scene in scenes:
-        remap_scene_cast(scene, remap)
+        remap_scene_cast(scene, targets)
     for entry in evidence.values():
         for version in entry.get('observed_versions', {}).values():
             body = version.get('design', {}).get('body_reference')
-            if body and body['character'] in remap:
-                body['character'] = remap[body['character']]
+            if body and body['character'] in targets:
+                body['character'] = targets[body['character']]
     if matched_versions is not None:
         for source, target in remap.items():
             if evidence[source].get('observed_versions'):
                 entry = matched_versions.setdefault(target, {**evidence[source], 'observed_versions': {}})
                 for key, version in evidence[source]['observed_versions'].items():
                     entry['observed_versions'].setdefault(key, version)
-    return {key: entry for key, entry in evidence.items() if key not in remap}
+    return {fresh.get(key, key): entry for key, entry in evidence.items() if key not in remap}
 
 
 def relevant_profiles(profiles, payload, active=()):

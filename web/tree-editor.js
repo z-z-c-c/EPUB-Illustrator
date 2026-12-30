@@ -10,6 +10,17 @@ function formPath(forms, id, stop) {
   return path.reverse().join(' › ');
 }
 
+function treeAppearance(node, tag) {
+  const p = node.resolved;
+  const colors = {};
+  for (const field of ['hair_color', 'eye_color', 'skin_color']) {
+    colors[field] = p.fields[field]?.value || 'not applicable';
+  }
+  const traits = Object.values(p.shared_traits).filter(t => t.mode === 'set').map(t => t.value);
+  return {tag, colors, body_form: p.fields.body_form?.value || '',
+    traits: traits.concat(p.private_traits.map(t => t.text)), form_kind: p.form_kind, clothing_policy: p.clothing_policy};
+}
+
 function formHue(id) {
   let hash = 17;
   for (const c of id) hash = (hash * 31 + c.codePointAt(0)) % 360;
@@ -274,16 +285,7 @@ function drawTreeCardEditor(key, card, allowRedraw) {
     if (Object.keys(changes).length) changes.stamp = view.stamp;
     return changes;
   };
-  editor.readAppearance = () => {
-    const p = current().resolved;
-    const colors = {};
-    for (const field of ['hair_color', 'eye_color', 'skin_color']) {
-      colors[field] = p.fields[field]?.value || 'not applicable';
-    }
-    const traits = Object.values(p.shared_traits).filter(t => t.mode === 'set').map(t => t.value);
-    return {tag: tag.value.trim(), colors, body_form: p.fields.body_form?.value || '',
-      traits: traits.concat(p.private_traits.map(t => t.text)), form_kind: p.form_kind, clothing_policy: p.clothing_policy};
-  };
+  editor.readAppearance = () => treeAppearance(current(), tag.value.trim());
   editor.readWardrobe = () => current().effective_wardrobe;
   editor.readSubjectKind = () => current().resolved.subject_kind;
   const output = element('pre');
@@ -418,7 +420,7 @@ function drawTreeCardEditor(key, card, allowRedraw) {
         const select = element('select');
         const options = Object.keys(forms()).map(fid => new Option(formPath(forms(), fid), fid));
         select.append(...options);
-        if (row.manual) select.append(new Option('恢复原绑定', ''));
+        if (row.manual) select.append(new Option('恢复原绑定 · ' + formPath(forms(), row.base), ''));
         select.value = row.form;
         select.onchange = () => run({action: 'assign', id: select.value, slot: row.slot, scene: row.scene}, selected);
         const label = wardrobeLabel('第 ' + row.chapter + ' 章 · ' + row.title + ' · ' + row.slot, select);

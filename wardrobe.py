@@ -48,7 +48,8 @@ def cast_slots(scene, cards=None):
         if count == 1:
             continue
         card = cards.get(key, {}) if cards is not None else {}
-        if form_subject_kind(card, scene_version_id(scene, key, key, card)) == 'group':
+        # A tree's explicit positions survive even if two are assigned the same form.
+        if not card.get('form_tree') and form_subject_kind(card, scene_version_id(scene, key, key, card)) == 'group':
             continue
         groups = set()
         for number in range(2, count + 1):
@@ -57,7 +58,7 @@ def cast_slots(scene, cards=None):
                 slot += '@'
             reserved.add(slot)
             version = scene_version_id(scene, slot, key, card)
-            if form_subject_kind(card, version) == 'group':
+            if not card.get('form_tree') and form_subject_kind(card, version) == 'group':
                 if version in groups:
                     continue
                 groups.add(version)

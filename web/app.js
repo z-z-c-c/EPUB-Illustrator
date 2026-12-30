@@ -803,6 +803,11 @@ function appearanceVersionChoices(card) {
 }
 
 function appearanceVersionLabel(card, id, name, includeGroup = true) {
+  if (card.form_tree) {
+    const {forms, default_form_id} = card.form_tree;
+    const fid = id ? Object.keys(forms).find(key => forms[key].ref === id) : default_form_id;
+    if (fid) return formPath(forms, fid) + (id ? '' : '（默认）');
+  }
   const group = includeGroup ? formGroupFor(card, id) : null;
   return (group ? group.name + ' / ' : '') + name + (id ? '' : '（默认）');
 }
@@ -819,7 +824,26 @@ function appearanceVersionSelect(card, current, skip) {
 }
 
 function sceneAppearanceSelect(card, scene, slot) {
-  return appearanceVersionSelect(card, scene.resolved_cast_versions?.[slot] || '');
+  const select = appearanceVersionSelect(card, scene.resolved_cast_versions?.[slot] || '');
+  const binding = scene.tree_positions?.[slot];
+  if (binding) {
+    const base = [...select.options].find(o => o.value === binding.base_version);
+    if (base) base.textContent += binding.manual_form_id ? ' · 恢复原绑定' : ' · 原绑定';
+  }
+  return select;
+}
+
+function sceneCardForVersion(card, version) {
+  const tree = card.tree_view?.tree;
+  if (tree) {
+    const node = version ? Object.values(tree.forms).find(n => n.ref === version) : tree.forms[tree.default_form_id];
+    if (node) return {...card, subject_kind: node.resolved.subject_kind, wardrobe: node.effective_wardrobe,
+      editable_appearance: treeAppearance(node, card.override?.tag || '')};
+  }
+  const group = formGroupFor(card, version);
+  if (!group) return card;
+  const appearance = inheritedAppearance(inheritedBase(group, version), group.forms[version]);
+  return {...card, wardrobe: group.forms[version].wardrobe, editable_appearance: appearance};
 }
 
 function openAppearanceVersion(projectId, character, card, version, remove) {
@@ -1839,7 +1863,7 @@ function drawCardReview(state) {
     message = '逐条调整外貌特征。';
     message += '只想使用人物标签时，清空原外貌即可。';
   }
-  if (allowRedraw) message += '改卡后会重绘该人物的出场场景，旧图保留供对照。';
+  if (allowRedraw) message += '改卡后会重绘受影响的幕，旧图保留供对照。';
   drawScenePlan(state);
   if (!state.scenes.length && !editingCards) {
     message = state.scene_exceptions?.some(row => row.missing)
@@ -1847,7 +1871,7 @@ function drawCardReview(state) {
       : '没有可绘制的场景。可以调整选幕要求后重新分析。';
   }
   const ready = state.status === 'ready';
-  if (ready) message = '修改角色后，重绘该角色出场且未跳过的场景，每幕生成 ' + state.settings.candidate_count +
+  if (ready) message = '仅保存会保留原图和选图。选择重绘时，仅处理受影响且未跳过的幕，每幕生成 ' + state.settings.candidate_count +
     ' 张。多人同幕只重绘一次，新图生成成功后解除该幕旧图的锁定，只从新图中选用。旧图仍可手动选回。';
   $('redraw-changed-cards').hidden = !ready;
   $('redraw-changed-cards').disabled = !ready;
@@ -2002,8 +2026,11 @@ function drawScene(scene) {
       info.append(element('summary', '实际提示词与造型'));
       const candidateCards = candidate.cast_slots
         ? Object.fromEntries(candidate.cast_slots.map(([key, card], index) => [key, {
-          name: `Person ${index + 1} · ${project.cards[card]?.name || card}`,
+          name: `Person ${index + 1} · ${candidate.cast_forms?.[key]?.name || project.cards[card]?.name || card}`,
         }])) : project.cards;
+      for (const [key, saved] of Object.entries(candidate.cast_forms || {})) {
+        if (saved.path) info.append(element('p', candidateCards[key].name + ' · ' + saved.path.join(' › '), 'hint'));
+      }
       for (const line of describeLooks(candidate.looks, candidateCards, candidate.clothing)) {
         info.append(element('p', line, 'hint'));
       }
@@ -2058,28 +2085,35 @@ function drawScene(scene) {
     const saved = project.cards[id];
     const card = {...saved, subject_kind: scene.cast_subject_kinds?.[slot] || saved.subject_kind};
     const version = scene.resolved_cast_versions?.[slot] || '';
-    const group = formGroupFor(card, version);
-    if (!group) return [slot, card];
-    const appearance = inheritedAppearance(inheritedBase(group, version), group.forms[version]);
-    return [slot, {...card, wardrobe: group.forms[version].wardrobe, editable_appearance: appearance}];
+    return [slot, sceneCardForVersion(card, version)];
   }));
+  const lookEditors = new Map();
+  const loadLooks = [];
+  const looks = element('div');
+  details.addEventListener('toggle', () => {
+    if (details.open) loadLooks.forEach(load => load());
+  });
   const countEditor = castCountFields(scene, project);
   if (countEditor.panel.childElementCount) form.append(countEditor.panel);
-  for (const [index, [key]] of slots.entries()) {
-    const card = sceneCards[key];
+  for (const [index, [key, owner]] of slots.entries()) {
+    let card = sceneCards[key];
     const section = element('fieldset', undefined, 'scene-person');
-    section.append(element('legend', 'Person ' + (index + 1) + ' · ' + characterLabel(card) +
-      (card.subject_kind === 'group' ? ' · 群体' : '')));
+    const legend = element('legend');
+    section.append(legend);
     if (Object.keys(card.appearance_versions || {}).length) {
       const select = sceneAppearanceSelect(card, scene, key);
       section.append(wardrobeLabel('本幕外貌版本', select));
       versionInputs.set(key, select);
     }
-    if (scene.cast_form_fallback?.[key]) section.append(element('p', '按默认形态绘制', 'hint'));
+    const preview = element('p', '', 'hint');
+    section.append(preview);
+    const proof = element('div');
+    section.append(proof);
+    if (scene.cast_form_fallback?.[key]) proof.append(element('p', '按默认形态绘制', 'hint'));
     const evidence = scene.cast_form_evidence?.[key];
     if (evidence) {
       const label = evidence.source === 'continuity' ? '沿用形态依据' : '形态依据';
-      section.append(element('p', `${label} · ${evidence.anchor} ${evidence.quote}`, 'hint'));
+      proof.append(element('p', `${label} · ${evidence.anchor} ${evidence.quote}`, 'hint'));
     }
     const row = scene.people?.[key];
     const inputs = {};
@@ -2104,34 +2138,75 @@ function drawScene(scene) {
       section.append(wardrobeLabel(title, input));
       inputs[field] = input;
     }
-    if (!card.wardrobe?.enabled && savedCard(card).clothing_policy !== 'none') {
-      const label = element('label', '本幕服装（自由文本）');
-      const input = element('textarea');
-      input.rows = 2;
-      input.maxLength = 600;
-      input.value = scene.looks?.[key] ? '' : scene.clothing?.[key]?.text || '';
-      input.defaultValue = input.value;
-      label.append(input);
-      section.append(label);
-      clothingInputs.set(key, input);
-    }
+    const free = element('label', '本幕服装（自由文本）');
+    const input = element('textarea');
+    input.rows = 2;
+    input.maxLength = 600;
+    input.defaultValue = scene.looks?.[key] ? '' : scene.clothing?.[key]?.text || '';
+    free.append(input);
+    section.append(free);
+    const plotGroups = () => [...project.wardrobe_groups, ...(card.wardrobe?.groups || [])];
     const plot = buildPlotEditor(scene.plot_items?.[key] || [],
-      new Map((scene.plot_status?.[key] || []).map((item) => [item.id, item])),
-      [...project.wardrobe_groups, ...(card.wardrobe?.groups || [])]);
+      new Map((scene.plot_status?.[key] || []).map((item) => [item.id, item])), plotGroups());
     section.append(plot.panel);
     plotEditors.set(key, plot);
     actors.set(key, inputs);
     form.append(section);
+    const host = element('div');
+    looks.append(host);
+    const select = versionInputs.get(key);
+    const editors = new Map();
+    const originalClosetEnabled = card.wardrobe?.enabled;
+    function refreshPosition() {
+      const version = select?.value || '';
+      const changed = version !== (scene.resolved_cast_versions?.[key] || '');
+      proof.hidden = changed;
+      const p = savedCard(card);
+      legend.textContent = 'Person ' + (index + 1) + ' · ' + characterLabel(card) +
+        (card.subject_kind === 'group' ? ' · 群体' : '');
+      preview.hidden = !card.form_tree;
+      if (card.form_tree) {
+        preview.textContent = [p.tag, p.body_form, ...Object.values(p.colors).filter(v => !colorNotApplicable(v)),
+          ...p.traits].filter(Boolean).join(', ');
+      }
+      free.hidden = !!card.wardrobe?.enabled || p.clothing_policy === 'none';
+      if (free.hidden) clothingInputs.delete(key);
+      else clothingInputs.set(key, input);
+      host.replaceChildren();
+      lookEditors.delete(key);
+      if (!details.open || p.clothing_policy === 'none') return;
+      if (!editors.has(version)) {
+        const previous = scene.looks?.[key];
+        const keep = !changed || (previous?.mode === 'manual' &&
+          (card.wardrobe?.enabled || !originalClosetEnabled) &&
+          (!previous.outfit_id || card.wardrobe?.outfits.some(o => o.id === previous.outfit_id)) &&
+          previous.items.every(i => i.source === 'temporary' ? plotGroups().some(g => g.id === i.group)
+            : card.wardrobe?.items.some(t => t.id === i.id)));
+        const context = {...scene, cast: [key]};
+        if (!keep) Object.assign(context, {looks: {}, clothing: {}, manual_wardrobe_adjustments: {}, wardrobe_status: {}});
+        const editor = buildSceneWardrobe(context, sceneCards, project.wardrobe_groups);
+        for (const line of describeLooks(context.looks?.[key] ? {[key]: context.looks[key]} : {}, sceneCards)) {
+          editor.panel.prepend(element('p', line, 'hint'));
+        }
+        editors.set(version, editor);
+      }
+      const editor = editors.get(version);
+      if (scene.cast_counts?.[owner] > 1) {
+        const summary = editor.panel.querySelector('summary');
+        if (summary) summary.textContent = 'Person ' + (index + 1) + ' · ' + card.name + '的本幕搭配';
+      }
+      host.append(editor.panel);
+      lookEditors.set(key, editor);
+    }
+    loadLooks.push(refreshPosition);
+    refreshPosition();
+    if (card.form_tree && select) select.addEventListener('change', () => {
+      card = sceneCards[key] = sceneCardForVersion(project.cards[owner], select.value);
+      plot.setGroups(plotGroups());
+      refreshPosition();
+      updateShuffle();
+    });
   }
-  const looks = element('div');
-  let lookEditor;
-  details.addEventListener('toggle', () => {
-    if (!details.open || lookEditor) return;
-    const dressed = slots.filter(([key]) => savedCard(sceneCards[key]).clothing_policy !== 'none').map(([key]) => key);
-    lookEditor = buildSceneWardrobe({ ...scene, cast: dressed }, sceneCards, project.wardrobe_groups);
-    looks.append(lookEditor.panel);
-  });
-  for (const line of describeLooks(scene.looks, sceneCards)) form.append(element('p', line, 'hint'));
   form.append(looks, element('p', '程序会把每人的角色卡、本幕服装和场景动作放在一起。', 'hint'));
   const controls = element('div', undefined, 'card-actions');
   const save = element('button', '保存设置');
@@ -2143,8 +2218,11 @@ function drawScene(scene) {
   render.className = 'primary';
   shuffle.value = 'shuffle';
   detect.value = 'detect';
-  shuffle.hidden = !slots.some(([key]) => sceneCards[key].wardrobe?.enabled && sceneCards[key].wardrobe.items.length &&
-    savedCard(sceneCards[key]).clothing_policy === 'auto');
+  function updateShuffle() {
+    shuffle.hidden = !slots.some(([key]) => sceneCards[key].wardrobe?.enabled && sceneCards[key].wardrobe.items.length &&
+      savedCard(sceneCards[key]).clothing_policy === 'auto');
+  }
+  updateShuffle();
   detect.hidden = !scene.cast.length;
   controls.append(save, render, shuffle, detect);
   const feedback = element('p', '', 'hint');
@@ -2173,9 +2251,9 @@ function drawScene(scene) {
         values.positive = fields.positive.value;
         values.negative = fields.negative.value;
       }
-      const changes = lookEditor?.read() || {};
+      const changes = Object.assign({}, ...[...lookEditors.values()].map(editor => editor.read()));
       if (Object.keys(changes).length) values.looks = changes;
-      const adjustments = lookEditor?.readAdjustments() || {};
+      const adjustments = Object.assign({}, ...[...lookEditors.values()].map(editor => editor.readAdjustments()));
       if (Object.keys(adjustments).length) values.manual_wardrobe_adjustments = adjustments;
       const clothing = Object.fromEntries([...clothingInputs].filter(([, input]) => input.value !== input.defaultValue)
         .map(([key, input]) => [key, input.value.trim()]));
@@ -2624,7 +2702,10 @@ function mergeTargetCard() {
 function updateMergeFormGroups() {
   const card = mergeTargetCard();
   const select = $('merge-form-group');
-  const groups = Object.entries(card?.form_groups || {}).filter(([, group]) => Object.keys(group.forms).length);
+  const tree = !!(card?.form_tree || (!$('merge-same-name').checked && project.cards[$('merge-source').value]?.form_tree));
+  $('merge-tree-note').hidden = !tree;
+  $('merge-legacy-note').hidden = tree;
+  const groups = tree ? [] : Object.entries(card?.form_groups || {}).filter(([, group]) => Object.keys(group.forms).length);
   select.replaceChildren(new Option('请选择目标形态组', ''), ...groups.map(([id, group]) => new Option(group.name, id)));
   $('merge-form-group-field').hidden = select.disabled = !groups.length;
   if (groups.length === 1) select.value = groups[0][0];
@@ -2634,7 +2715,7 @@ function updateMergeFormGroups() {
 function updateMergeFormVersions(card) {
   const select = $('merge-form-version');
   const group = card?.form_groups?.[$('merge-form-group').value];
-  const visible = !!(card?.form_groups || Object.keys(card?.appearance_versions || {}).length);
+  const visible = $('merge-tree-note').hidden && !!(card?.form_groups || Object.keys(card?.appearance_versions || {}).length);
   const versions = visible ? appearanceVersionChoices(card).filter(([id]) =>
     !card.form_groups || group && Object.hasOwn(group.forms, id)) : [];
   select.replaceChildren(new Option('请选择目标形态', ''), ...versions.map(([id, label]) =>
@@ -2644,6 +2725,7 @@ function updateMergeFormVersions(card) {
 }
 
 $('merge-same-name').addEventListener('change', updateMergeMode);
+$('merge-source').addEventListener('change', updateMergeFormGroups);
 $('merge-target').addEventListener('change', updateMergeFormGroups);
 $('merge-form-group').addEventListener('change', () => updateMergeFormVersions(mergeTargetCard()));
 $('close-merge').addEventListener('click', () => $('merge-dialog').close());

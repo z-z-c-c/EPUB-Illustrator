@@ -27,8 +27,11 @@ from xml.parsers.expat import ExpatError
 
 import epub
 import form_inheritance
+import form_wardrobe
 import form_timeline
+import tree_cards
 import tree_editor
+import tree_scenes
 import identities
 import novel_analysis
 import analysis_tree
@@ -714,16 +717,7 @@ def analyze_book(folder, state, book, api, stop):
     if settings.get('allow_appearance_versions'):
         planner.resolve_body_references(state['cards'], state['cards'])
         finalize_scene_forms(state['scenes'], state['cards'])
-        for key, card in state['cards'].items():
-            if card.get('form_tree') and 'initial_form_tree' not in card:
-                card['initial_form_tree'] = copy.deepcopy(card['form_tree'])
-                tree = card['form_tree']
-                ids = {node['ref']: fid for fid, node in tree['forms'].items()}
-                ids[''] = tree['default_form_id']
-                card['initial_form_bindings'] = {
-                    s['id']: {slot: ids[planner.scene_version_id(s, slot, key, card)]
-                              for slot, owner in wardrobe.cast_slots(s, state['cards']).items() if owner == key}
-                    for s in state['scenes'] if key in s['cast']}
+        tree_scenes.bind_new(state['scenes'], state['cards'])
         save(folder, state)
 
 
@@ -834,6 +828,7 @@ def supplement_scenes(folder, state, book, api, stop):
         if group not in missing or added[group] >= missing[group] or scene['anchor'] in existing:
             continue
         added[group] += 1
+        existing.add(scene['anchor'])
         new_scenes.append(scene)
     evidence = resolve_scene_identities(folder, state, book, new_scenes, results, api, stop,
                                         supplement=True) if new_scenes else {}
@@ -844,14 +839,29 @@ def supplement_scenes(folder, state, book, api, stop):
         known = planner.appearance_version_names(card)
         known.update(card.get('appearance_version_aliases', {}))
         novel = {name: version for name, version in entry['observed_versions'].items() if name not in known}
+        forms = card.get('form_tree', {}).get('forms', {})
+        if forms:
+            known_ids = set(forms) | {i for node in forms.values() for i in node.get('merged_ids', [])}
+            novel = {ref: part for ref, part in entry['observed_versions'].items()
+                     if part.get('design', {}).get('id') not in known_ids}
         if novel and settings.get('allow_appearance_versions'):
             parents = {}
             for version in novel.values():
-                parent = version.get('design', {}).get('parent')
-                if parent:
+                design = version.get('design', {})
+                parent = design.get('parent')
+                parent_id = design.get('parent_id')
+                if parent_id in forms:
+                    source = tree_scenes.version(card['form_tree'], parent_id)
+                    parent = parent or forms[parent_id]['ref']
+                elif parent:
                     source = planner.confirmed_appearance_version(card, identities.name_key(parent))
-                    if source is not None:
-                        parents[parent] = planner.editable_card(planner.card_for_version(card, source))
+                else:
+                    continue
+                if source is not None:
+                    profile = planner.editable_card(planner.card_for_version(card, source))
+                    private = {t['text'] for t in forms.get(parent_id, {}).get('private_traits', [])}
+                    profile['traits'] = [t for t in profile['traits'] if t not in private]
+                    parents[parent] = profile
             default_group = card.get('form_groups', {}).get(planner.form_group_id(card, ''), {})
             evidence[key] = {**entry, 'observed_versions': novel,
                              **({'_existing_card': card} if card.get('form_tree') else {}),
@@ -884,6 +894,34 @@ def supplement_scenes(folder, state, book, api, stop):
         if variants:
             planner.add_supplement_forms(existing, evidence[key]['observed_versions'])
         cards[key] = existing
+    for key, entry in matched_versions.items():
+        if key not in cards and entry.get('original_clothes') and state['cards'][key].get('form_tree'):
+            existing = copy.deepcopy(state['cards'][key])
+            if tree_cards.add_originals(existing, existing['form_tree'], entry['original_clothes']):
+                existing['form_tree']['revision'] += 1
+                cards[key] = existing
+    combined = {**state['cards'], **cards}
+    if settings.get('allow_appearance_versions'):
+        planner.resolve_body_references(combined, cards)
+        finalize_scene_forms(new_scenes, combined)
+        for key in {k for scene in new_scenes for k in scene['cast']} - cards.keys():
+            if combined[key].get('form_tree'):
+                cards[key] = combined[key] = copy.deepcopy(combined[key])
+        tree_scenes.bind_new(new_scenes, combined)
+    records = dict(state.get('evidence', {}))
+    for key, entry in evidence.items():
+        entry.pop('_existing_card', None)
+        previous = records.get(key)
+        if previous and combined[key].get('form_tree'):
+            records[key] = {**previous,
+                            'observed_versions': {**previous.get('observed_versions', {}),
+                                                  **entry.get('observed_versions', {})},
+                            'evidence': identities.append_evidence(previous.get('evidence', []), entry.get('evidence', []))}
+        else:
+            records[key] = entry
+    for key in cards.keys() & records.keys():
+        if combined[key].get('form_tree'):
+            records[key] = dict(records[key], original_clothes=combined[key].get('original_clothes', []))
     skipped = 0
     for group, count in missing.items():
         extra = min(plan[group]['skipped_scenes'], count - added[group])
@@ -891,13 +929,8 @@ def supplement_scenes(folder, state, book, api, stop):
         groups[group]['skipped_scenes'] = groups[group].get('skipped_scenes', 0) + extra
         skipped += extra
     state['scenes'].extend(new_scenes)
-    state['cards'].update(cards)
-    if settings.get('allow_appearance_versions'):
-        planner.resolve_body_references(state['cards'], cards)
-        finalize_scene_forms(new_scenes, state['cards'])
-    for entry in evidence.values():
-        entry.pop('_existing_card', None)
-    state.setdefault('evidence', {}).update(evidence)
+    state['cards'].update({key: combined[key] for key in cards})
+    state['evidence'] = records
     state['supplement_result'] = {'added': sum(added.values()), 'skipped': skipped}
 
 
@@ -1016,14 +1049,15 @@ def schedule_scene_redraw(state, scene, *, pending_count=None, rewrite_manual=Fa
         rerender_ids.append(scene['id'])
 
 
-def schedule_card_redraws(state, keys):
+def schedule_card_redraws(state, ids):
+    selected = set(ids)
     for scene in state['scenes']:
-        if scene['active'] and keys.intersection(scene['cast']):
+        if scene['id'] in selected:
             schedule_scene_redraw(state, scene)
 
 
 def reset_cast_staging(scene, slots):
-    for field in ('cast_versions', 'looks', 'clothing', 'plot_items', 'hidden_wardrobe', 'wardrobe_adjustments',
+    for field in ('cast_versions', 'tree_bindings', 'looks', 'clothing', 'plot_items', 'hidden_wardrobe', 'wardrobe_adjustments',
                   'manual_wardrobe_adjustments', 'cast_form_pending', 'cast_form_fallback', 'cast_form_evidence'):
         entries = scene.get(field, {})
         for key in entries.keys() - slots.keys():
@@ -1205,15 +1239,35 @@ def finalize_scene_forms(scenes, cards):
 def set_scene_versions(state, scene, changes):
     cards = state['cards']
     slots = wardrobe.cast_slots(scene, cards)
-    if not isinstance(changes, dict) or changes.keys() - slots.keys() or any(
+    if not isinstance(changes, dict) or changes.keys() - slots.keys():
+        raise ValueError('包含不存在的出镜位置。')
+    changes = dict(changes)
+    positions = tree_scenes.positions(scene, cards)
+    for slot in changes.keys() & positions.keys():
+        if changes[slot] is None:
+            changes[slot] = positions[slot]['base_version']
+    if any(
         not isinstance(value, str) or (value and value not in cards[slots[key]].get('appearance_versions', {}))
         for key, value in changes.items()
     ):
         raise ValueError('请选择该角色已有的外貌版本。')
     current = {slot: planner.scene_version_id(scene, slot, key, cards[key]) for slot, key in slots.items()}
     changed = {slot: key for slot, key in changes.items() if current[slot] != key}
-    for field, removed in (('cast_form_pending', changes), ('cast_form_fallback', changes),
-                           ('cast_form_evidence', changed)):
+    for slot in changed.keys() & positions.keys():
+        owner = slots[slot]
+        row = tree_scenes.binding(scene, slot, owner, cards[owner])
+        if changes[slot] == positions[slot]['base_version']:
+            row.pop('manual_form_id', None)
+        else:
+            row['manual_form_id'] = tree_scenes.form_id(cards[owner], changes[slot])
+        tree_scenes.store_binding(scene, slot, row)
+    # Explicitly pin the other positions before changing the primary fallback.
+    for slot in positions:
+        if slots[slot] in changed and slot not in changes:
+            scene.setdefault('cast_versions', {})[slot] = current[slot]
+    for field, removed in (('cast_form_pending', changes.keys() - positions.keys()),
+                           ('cast_form_fallback', changes.keys() - positions.keys()),
+                           ('cast_form_evidence', changed.keys() - positions.keys())):
         if field in scene:
             keep = {key: value for key, value in scene[field].items() if key not in removed}
             if keep:
@@ -1226,6 +1280,21 @@ def set_scene_versions(state, scene, changes):
         for slot, version in changed.items():
             card = cards[slots[slot]]
             previous = current[slot]
+            if slot in positions:
+                if scene.get('people'):
+                    scene['preserve_cast_directions'] = True
+                old = planner.card_for_version(card, previous)
+                new = planner.card_for_version(card, version)
+                look = scene.get('looks', {}).get(slot)
+                if look and look.get('mode') == 'manual':
+                    check = dict(look, item_ids=[i['id'] for i in look['items']])
+                    if ((old['wardrobe']['enabled'] and not new['wardrobe']['enabled']) or
+                            not form_wardrobe.valid_look(check, new['wardrobe'])):
+                        scene['looks'].pop(slot)
+                        scene.get('manual_wardrobe_adjustments', {}).pop(slot, None)
+                if old['wardrobe'] != new['wardrobe'] or planner.card_profile(old) != planner.card_profile(new):
+                    scene['refresh_form_wardrobe'] = True
+                continue
             if planner.form_subject_kind(card, previous) != planner.form_subject_kind(card, version):
                 scene.get('people', {}).pop(slot, None)
             if card.get('form_groups'):
@@ -1490,7 +1559,8 @@ def existing_narrator_matches(folder, state, target):
                     if row['anchor'] in positions:
                         observations.append(identities.clean_observation(row, positions[row['anchor']][0] + 1))
     matches = identities.narrator_matches(state['cards'], state['scenes'], observations, positions)
-    return [key for key, dest in matches.items() if dest == target]
+    return [key for key, dest in matches.items() if dest == target
+            and not tree_scenes.merge_conflict(state, key, target)]
 
 
 def merge_character(state, source, target, target_version=None):
@@ -1499,6 +1569,9 @@ def merge_character(state, source, target, target_version=None):
             or source not in cards or target not in cards):
         raise ValueError('请选择两张不同的角色卡。')
     absorbed, kept = cards[source], cards[target]
+    if absorbed.get('form_tree') or kept.get('form_tree'):
+        tree_scenes.merge(state, source, target)
+        return
     if target_version is not None and (not isinstance(target_version, str) or
                                        target_version and target_version not in kept.get('appearance_versions', {})):
         raise ValueError('请选择要保留角色已有的目标形态。')
@@ -1644,6 +1717,7 @@ def enqueue(state, scene, count):
     plot = {key: row['plot'] for key, row in styling.items() if row['plot']}
     slots = wardrobe.cast_slots(scene, state['cards'])
     decisions = {key: planner.wardrobe_decisions(scene, key, allow_exclusion) for key in slots}
+    forms = tree_scenes.candidate_forms(scene, state['cards'], slots)
     for _ in range(count):
         candidate = {'id': uuid.uuid4().hex, 'seed': secrets.randbits(48), 'status': 'waiting',
                      'attempts': 0, 'positive': positive, 'negative': negative,
@@ -1651,6 +1725,8 @@ def enqueue(state, scene, count):
                      'replace_plot_clothing': replace_plot_clothing,
                      'allow_model_clothing_exclusion': allow_exclusion,
                      'card_revision': scene.get('card_revision', 0)}
+        if forms:
+            candidate['cast_forms'] = forms
         if looks:
             candidate['looks'] = looks
         if clothing:
@@ -1659,11 +1735,11 @@ def enqueue(state, scene, count):
             candidate['plot_items'] = plot
         if scene.get('hidden_wardrobe'):
             candidate['hidden_wardrobe'] = {key: list(ids) for key, ids in scene['hidden_wardrobe'].items()}
-        if scene.get('cast_counts'):
+        if scene.get('cast_counts') or forms:
             candidate['cast_slots'] = list(slots.items())
         if any(decisions.values()):
             candidate['wardrobe_adjustments'] = decisions
-        scene['candidates'].append(candidate)
+        scene['candidates'].append(copy.deepcopy(candidate))
 
 
 def hq_config(settings):
@@ -2491,6 +2567,7 @@ def review_scene_rows(folder, scenes, cards, settings):
                     (cards[key].get('default_appearance_name') or slot in row.get('cast_form_fallback', {}))}
         if resolved:
             row['resolved_cast_versions'] = resolved
+        row['tree_positions'] = tree_scenes.positions(scene, cards)
         row['cast_subject_kinds'] = {slot: planner.form_subject_kind(cards[key], planner.scene_version_id(scene, slot, key, cards[key]))
                                      for slot, key in row['cast_slots'] if key in cards}
         for key, _ in row['cast_slots']:
@@ -2855,7 +2932,7 @@ class Handler(BaseHTTPRequestHandler):
                 elif action == 'merge-characters':
                     if not summary(state)['can_merge_cards']:
                         raise ValueError('请在可编辑角色卡的状态下合并角色。')
-                    changed = self.edit_cards(state, body.get('cards', {}))
+                    changed = tree_scenes.affected_scenes(state, body.get('cards', {}), self.edit_cards)
                     if state['operation'] not in {'analyze', 'supplement', 'review_cards'}:
                         schedule_card_redraws(state, changed)
                     target = body.get('target')
@@ -2883,7 +2960,7 @@ class Handler(BaseHTTPRequestHandler):
                         scenes = [{'id': scene['id'], 'title': scene['title'], 'chapter': scene['chapter'] + 1,
                                    'active': scene['active'], 'slots': len(slots)} for scene, slots in affected]
                         return self.json_reply({'scenes': scenes})
-                    changed = self.edit_cards(state, body.get('cards', {}))
+                    changed = tree_scenes.affected_scenes(state, body.get('cards', {}), self.edit_cards)
                     affected = change_appearance_version(state, body.get('character'), body.get('version'), body)
                     if state['operation'] not in {'analyze', 'supplement', 'review_cards'}:
                         schedule_card_redraws(state, changed)
@@ -2923,9 +3000,7 @@ class Handler(BaseHTTPRequestHandler):
                     if action == 'cards' and body.get('redraw_changes') is True:
                         if state['status'] != 'ready':
                             raise ValueError('请在全书出图完成后使用改卡重绘。')
-                        changed = self.edit_cards(state, body.get('cards', {}))
-                        ids = [scene['id'] for scene in state['scenes']
-                               if scene['active'] and not scene['skipped'] and changed.intersection(scene['cast'])]
+                        ids = tree_scenes.affected_scenes(state, body.get('cards', {}), self.edit_cards)
                         if ids:
                             self.rerender(folder, state, {'ids': ids, 'count': state['settings']['candidate_count']},
                                           key.strip(), card_edit=True)
@@ -3183,9 +3258,9 @@ class Handler(BaseHTTPRequestHandler):
         redraw = body.get('redraw_cards', [])
         if not isinstance(redraw, list) or any(not isinstance(key, str) or key not in state['cards'] for key in redraw):
             raise ValueError('包含未知的重绘角色。')
-        changed = self.edit_cards(state, body.get('cards', {}))
+        changed = tree_scenes.affected_scenes(state, body.get('cards', {}), self.edit_cards, redraw)
         if state['operation'] not in {'analyze', 'supplement'}:
-            schedule_card_redraws(state, changed.union(redraw))
+            schedule_card_redraws(state, changed)
 
     def edit_scene(self, folder, state, body):
         scene = next((item for item in state['scenes'] if item['active'] and item['id'] == body.get('id')), None)

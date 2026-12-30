@@ -1097,6 +1097,7 @@ function buildPlotEditor(items, status, groups) {
   panel.append(element('summary', '本幕剧情道具'));
   const list = element('div', undefined, 'scene-look-options');
   const readers = new Map();
+  const groupFields = new Map();
   const add = wardrobeButton('添加剧情道具', () => addRow({ kind: 'worn' }).focus());
 
   function addRow(item) {
@@ -1113,6 +1114,7 @@ function buildPlotEditor(items, status, groups) {
     group.append(new Option(groupName, ''), ...groups.map((item) => new Option(item.label, item.id)));
     const resolved = current?.resolved_group || item.group;
     group.value = groups.some((row) => row.id === resolved) ? resolved : '';
+    groupFields.set(row, group);
     const groupLabel = wardrobeLabel('服装组', group);
     const showGroup = () => { groupLabel.hidden = !['worn', 'removed'].includes(kind.value); };
     showGroup();
@@ -1123,6 +1125,7 @@ function buildPlotEditor(items, status, groups) {
     const toggle = element('label');
     toggle.append(enabled, ' 在本幕采用');
     const remove = wardrobeButton('移除此项', () => {
+      groupFields.delete(row);
       readers.delete(row);
       row.remove();
       add.disabled = readers.size >= 8;
@@ -1148,7 +1151,21 @@ function buildPlotEditor(items, status, groups) {
   const values = () => [...readers.values()].map((read) => read()).filter((row) => row.id || row.prompt);
   const initial = JSON.stringify(values());
   panel.append(list, add);
-  return { panel, read: () => {
+  function setGroups(next) {
+    groups = next;
+    for (const field of groupFields.values()) {
+      const selected = field.selectedOptions[0];
+      const value = field.value;
+      field.replaceChildren(field.options[0], ...groups.map(g => new Option(g.label, g.id)));
+      if (value && !groups.some(g => g.id === value)) {
+        selected.disabled = true;
+        selected.textContent = selected.textContent.replace(/（此形态不可用）$/, '') + '（此形态不可用）';
+        field.append(selected);
+      }
+      field.value = value;
+    }
+  }
+  return { panel, setGroups, read: () => {
     const rows = values();
     return JSON.stringify(rows) === initial ? null : rows;
   } };

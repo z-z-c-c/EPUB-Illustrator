@@ -10,6 +10,7 @@ from uuid import uuid4
 import form_wardrobe
 import planner
 import tree_cards
+import tree_scenes
 import wardrobe
 from form_tree import FormTree, POLICIES, SECTIONS, _update_look
 
@@ -68,29 +69,16 @@ def _current(slot):
 def _snapshot(state, key):
     card = state['cards'][key]
     data = card['form_tree']
-    forms = data['forms']
-    ids = {node['ref']: fid for fid, node in forms.items()}
-    ids[''] = data['default_form_id']
     result = []
     for scene in state['scenes']:
         if key not in scene['cast']:
             continue
-        original = card.get('initial_form_bindings', {}).get(scene['id'], {})
         slots = []
         for slot, owner in wardrobe.cast_slots(scene, state['cards']).items():
             if owner != key:
                 continue
-            fid = ids[planner.scene_version_id(scene, slot, key, card)]
-            saved = scene.get('tree_bindings', {}).get(slot, {})
-            initial = saved.get('analyzed_form_id', original.get(slot, fid))
-            row = dict(slot_id=slot, character_id=data['character_id'], analyzed_form_id=initial)
-            base = saved.get('replacement_form_id', initial)
-            if base not in forms:
-                base = fid
-            if initial != base:
-                row['replacement_form_id'] = base
-            if fid != base:
-                row['manual_form_id'] = fid
+            row = dict(slot_id=slot, character_id=data['character_id'],
+                       **tree_scenes.binding(scene, slot, key, card))
             look = scene.get('looks', {}).get(slot)
             if look:
                 row['look'] = dict(look, item_ids=[item['id'] for item in look.get('items', [])])
@@ -132,7 +120,7 @@ def _view(draft, token=None):
         forms[source].setdefault('impact', {}).setdefault(section, {})[trait] = [
             count, len(seen), len(rendered & seen)]
     positions = [dict(scene=s['scene_id'], title=s['title'], chapter=s['chapter'], slot=row['slot_id'],
-                      form=_current(row), manual=bool(row.get('manual_form_id')))
+                      form=_current(row), base=tree_scenes.base_form(row), manual=bool(row.get('manual_form_id')))
                  for s in scenes if s['active'] for row in s['slots']]
     return dict(tree=data, stamp=draft.stamp, draft=token, undo=len(draft.history), positions=positions)
 
@@ -287,7 +275,8 @@ def _plan(card, tree, scenes, op):
             if ref not in targets and ref not in invalid:
                 continue
             current = _current(slot)
-            interval = _interval(forms[current], scene['anchor']) if current == fid else None
+            interval = (_interval(forms[fid], scene['anchor']) if ranges and
+                        tree_scenes.base_form(slot) == fid else None)
             rows.append(dict(scene=ref[0], slot=ref[1], title=scene['title'], chapter=scene['chapter'],
                              anchor=scene['anchor'], active=scene['active'], interval=interval,
                              interval_label=ranges.get(interval),
@@ -413,16 +402,21 @@ def commit(state, key, change):
             slot = row['slot_id']
             fid = _current(row)
             version = '' if fid == tree.default else data['forms'][fid]['ref']
-            scene.setdefault('tree_bindings', {})[slot] = {k: row[k] for k in _BINDINGS if k in row}
-            scene.setdefault('cast_versions', {})[slot] = version
-            if old_forms[sid, slot] != fid:
-                for field in ('cast_form_pending', 'cast_form_fallback', 'cast_form_evidence'):
-                    scene.get(field, {}).pop(slot, None)
+            binding = {k: row[k] for k in _BINDINGS if k in row}
+            if tree_scenes.binding(previous, slot, key, card) != binding:
+                tree_scenes.store_binding(scene, slot, binding)
+            if (old_forms[sid, slot] != fid or planner.scene_version_id(previous, slot, key, card) != version
+                    or planner.scene_version_id(scene, slot, key, updated) != version):
+                scene.setdefault('cast_versions', {})[slot] = version
+                if scene.get('people'):
+                    scene['preserve_cast_directions'] = True
             closet = tree.card(fid)['wardrobe']
             previous_card = planner.card_for_scene(previous, slot, key, state['cards'])
             previous_closet = previous_card['wardrobe']
             if (closet != previous_closet or
                     tree.resolve(fid)['clothing_policy'] != planner.card_profile(previous_card)['clothing_policy']):
+                if scene.get('people'):
+                    scene['preserve_cast_directions'] = True
                 scene['refresh_form_wardrobe'] = True
                 if not scene.get('clothing', {}).get(slot, {}).get('manual'):
                     scene.get('clothing', {}).pop(slot, None)

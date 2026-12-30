@@ -84,6 +84,35 @@ def _set_profile(node, profile, raw, base):
             shared[uuid4().hex] = {'mode': 'set', 'value': text}
 
 
+def add_originals(card, tree, clothes):
+    """Attach new citations to their owners without resetting user-edited wardrobes."""
+    forms = tree['forms']
+    if not clothes:
+        return False
+    seen_ids = set()
+    existing_citations = set()
+    for fid, node in forms.items():
+        for item in node.get('original_clothes', []):
+            seen_ids.add((fid, item['original_id']))
+            existing_citations.add((fid, item.get('anchor'), wardrobe.item_signature(item)))
+    changed = False
+    for item in clothes:
+        fid = item.get('form_id')
+        if fid is None and len(forms) == 1:
+            fid = tree['default_form_id']
+        if fid not in forms:
+            raise ValueError('Missing original clothing owner')
+        item = dict(item, original_id=item.get('original_id', item['id']))
+        if ((fid, item['original_id']) in seen_ids or
+                (fid, item.get('anchor'), wardrobe.item_signature(item)) in existing_citations):
+            continue
+        seen_ids.add((fid, item['original_id']))
+        forms[fid].setdefault('original_clothes', []).append(item)
+        card.setdefault('original_clothes', []).append(item)
+        changed = True
+    return changed
+
+
 def build(character, entry, reply, parse_profile):
     observed = entry['observed_versions']
     by_id = {v['design']['id']: (ref, v) for ref, v in observed.items()}
@@ -98,8 +127,8 @@ def build(character, entry, reply, parse_profile):
     data = deepcopy(card.get('form_tree', dict(character_id=character, name=entry['name'], revision=0, forms={})))
     forms = data['forms']
     for fid, (ref, part) in by_id.items():
-        if fid in forms:
-            raise ValueError('Supplements must not overwrite an existing form')
+        if fid in forms or fid in data.get('retired_form_ids', []):
+            raise ValueError('Supplements must not overwrite an existing or retired form')
         design = part['design']
         node = forms[fid] = dict(name=design['label'], parent_id=design.get('parent_id'), ref=ref,
                                  provisional=design.get('provisional', False),
@@ -132,17 +161,11 @@ def build(character, entry, reply, parse_profile):
         fid = refs.get(name_key(span['form']))
         if fid is None:
             raise ValueError('An interval references an unknown form')
-        forms[fid].setdefault('intervals', []).append(deepcopy(span))
-    for item in entry.get('original_clothes', []):
-        fid = item.get('form_id')
-        if fid is None and len(forms) == 1:
-            fid = tree.default
-        if fid not in forms:
-            raise ValueError('Missing original clothing owner')
-        item = dict(item, original_id=item.get('original_id', item['id']))
-        forms[fid].setdefault('original_clothes', []).append(item)
-        if existing:
-            card.setdefault('original_clothes', []).append(item)
+        if fid in by_id:
+            forms[fid].setdefault('intervals', []).append(deepcopy(span))
+    if not existing and 'original_clothes' in entry:
+        card['original_clothes'] = []
+    add_originals(card, data, entry.get('original_clothes', []))
     card['form_tree'] = FormTree(data).dump()
     project(card, only=set(by_id) if existing else None)
     return card

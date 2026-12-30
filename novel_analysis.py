@@ -108,6 +108,7 @@ for every structural edit or non-provisional rename. merge_forms:[{source_id,tar
 only for evidence-proven identical designs, never bodies seen together. move_originals:[{original_id,
 form_id,anchor,quote}] only to correct ownership. Never delete history. Use one representation per form.
 For supplements only add missing forms; never change existing structure, labels or assignments.
+Never reuse a retired or merged ID listed in unavailable_form_ids. Use a fresh ID for a new form.
 Turn 2 uses the accepted IDs.
 """
 
@@ -703,6 +704,7 @@ class CandidateAnalysis:
         for owner, person in self.people.items():
             if self.scopes[owner] is None:
                 reserved[owner].update(d.get('id') for d in self._catalog(name_key(person)).values())
+                reserved[owner].update(self.prior.get(name_key(person), {}).get('unavailable_form_ids', []))
         for row in definitions.values():
             owner, fid = row['character_id'], row.get('id')
             if not fid or (owner, fid) in self.forms:

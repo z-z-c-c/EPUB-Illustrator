@@ -158,7 +158,7 @@ def resolve(forms, path):
             'settings': settings}
 
 
-def _new_ids(closet):
+def new_ids(closet):
     return {kind: {r['id']: ('custom-' if kind == 'group' else '') + uuid4().hex
                    for r in closet.get(collection, [])} for kind, collection in KINDS.items()}
 
@@ -203,7 +203,7 @@ def copy_root(closet):
     result['items'] = list(kept.values())
     for outfit in result['outfits']:
         outfit['item_ids'] = [aliases[i] for i in outfit['item_ids']]
-    remap(result, _new_ids(result))
+    remap(result, new_ids(result))
     for item in result['items']:
         item['source'] = 'user'
         for field in ('original_id', 'anchor', 'anchors', 'source_form'):
@@ -215,7 +215,7 @@ def transfer(source, forms, branch, removed):
     """Give a direct child its own resources and rewrite references throughout its branch."""
     old = source.get('wardrobe', {})
     child = forms[branch[0]]
-    mapping = _new_ids(old)
+    mapping = new_ids(old)
     if source.get('original_clothes'):
         child['original_clothes'] = deepcopy(source['original_clothes']) + child.get('original_clothes', [])
     if not old:

@@ -173,7 +173,8 @@
       <label>要保留的角色<select id="merge-target" required></select></label>
       <label id="merge-form-group-field" hidden>目标形态组<select id="merge-form-group" required disabled></select></label>
       <label id="merge-form-version-field" hidden>目标形态<select id="merge-form-version" required disabled></select></label>
-      <p class="hint">新并入的出镜位使用所选形态和衣柜。同幕已有目标角色的出镜位会保留其原形态。历史候选图保留原提示词。</p>
+      <p class="hint" id="merge-tree-note" hidden>两张卡的形态树和衣柜将分别保留。出镜位置沿用原形态，历史候选图不变。独立分身、借身双方和曾独立同幕的角色不能合并。</p>
+      <p class="hint" id="merge-legacy-note">新并入的出镜位使用所选形态和衣柜。同幕已有目标角色的出镜位会保留其原形态。历史候选图保留原提示词。</p>
       <div class="card-actions">
         <button type="submit" class="primary">确认合并</button>
         <button id="close-merge" type="button">取消</button>
@@ -362,7 +363,7 @@
           <div class="card-submit panel">
             <label id="card-key-field">API Key <span class="muted">按需填写</span><input id="card-key" type="password" autocomplete="off" spellcheck="false"></label>
             <div class="card-actions">
-              <button id="redraw-changed-cards" type="submit" class="primary" hidden>保存并重绘出场场景</button>
+              <button id="redraw-changed-cards" type="submit" class="primary" hidden>保存并重绘受影响的幕</button>
               <button id="save-cards" type="submit" hidden>保存角色卡</button>
               <button id="resume-without-cards" type="submit" form="resume-form" hidden>不改角色卡，直接继续</button>
               <button id="generate" type="submit" class="primary">开始出图并自动导出</button>
