@@ -5,6 +5,7 @@ import json
 import re
 from collections import Counter, defaultdict
 
+import analysis_tree
 from form_timeline import name_key
 from identities import HONORIFIC, INTRODUCTION, PRONOUNS
 from providers import ProviderError
@@ -17,8 +18,9 @@ donors only. Defer final cast and scene details.
 Read even unillustrated passages for introductions, changes, permanent appearance, anatomy and size.
 Separate garments. Never invent facts. Use empty arrays or empty appearance when unknown.
 One batch ID per person across observations. Distinguish namesakes by ID and stable descriptive qualifiers.
-Never merge independent people seen together by alias or honorific. Original, clone and illusion of ONE
-person share an ID with separate forms when enabled. On revelation keep ID, give aliases and identity_quote.
+Never merge independent people seen together by alias or honorific. An independently acting clone is a separate
+character with its own ID and card even if identical. Mark its observation independent_clone:true.
+An illusion or past self of ONE person can share that ID with different forms. On revelation keep ID, give aliases and identity_quote.
 Use named for known names, unnamed for descriptive roles, narrator for unknown viewpoints. Unnamed roles
 may span chapters with evidence. For unidentified narrators spanning chapters set continuous_pov:true
 on an observation only for verified viewpoint continuity (ongoing action, memory), else split IDs.
@@ -28,24 +30,22 @@ Dialogue "I" cannot establish viewpoint. Use novel-language names, never pronoun
 """
 
 FORMS = """
-Report forms for visible changes and known designs. Omit forms for a new ordinary person to use defaults:
-"forms":[{"character_id":"C1","id":"F1","name":"ordinary","group":"adult human",
+Report visible forms as a forest per character. Omit forms for a new ordinary person to use defaults:
+"forms":[{"character_id":"C1","id":"F1","name":"普通形态","parent_id":null,
 "anchor":"paragraph ID","quote":"short exact excerpt","appearance":"this form's appearance",
 "ranges":[{"from":"paragraph ID","through":"BATCH_END","quote":"exact onset excerpt"}]}].
-Use distinct IDs within each owner. Combine identical forms' ranges. Names must be distinct WITHIN a group only.
-For a first sole form without specific labels use "普通形态" in "默认形态组". Cite verbatim. Reuse exact
-prior design labels (label is the display name, form is the reference), group names and distinguishing features when applicable. First consider continuation
-of prior_form, then reuse of any older form, then a new variant, finally a new group. The first form seeds
-a provisional group. Keep the same group for a similar base age, scale, anatomy and subject kind. Inherit
-the group by default; for a refinement of a specific form add parent_id pointing to that form in the same
-group (e.g. new eye color on a half-dragon keeps its horns and tail). If its parent is only in the prior
-catalog, use parent_name with that exact prior form name instead of inventing evidence in this batch.
-Preserve prior parents when reusing forms. Use a separate group for substantially different bodies.
+Use distinct IDs within each character and different names among siblings. Cite verbatim. Reuse existing
+IDs and labels. First consider continuing prior_form, then reusing an older form, then a child or a new root.
+A tree shares compatible physical traits and clothes across similar designs. Inherit by visible anatomy,
+age, scale and reusable features, NEVER by chronology. A werewolf after a half-dragon does NOT imply
+inheritance. Different bodies may be separate roots. A new eye color on a half-dragon inherits that
+half-dragon's horns and tail via parent_id. Each form can appear itself. No synthetic base children.
+Record form_id on each clothes item for its actual wearer. Use only IDs within its character.
 Distinguish partial and full changes,
 marks, lost wings, stages of scales and eye changes. Clothing, occlusion, shared features, time passing
 or silence do not establish a change or recovery. Keep identity separate from the visible body in swaps,
 possession and reincarnation. Include each original body before swaps or injury. For a borrowed body
-use a separate group and body_reference:{"character_id":"C2","form_id":"F1"} for its actual source
+use a root with parent_id:null and body_reference:{"character_id":"C2","form_id":"F1"} for its actual source
 version. Never leak later changes into earlier forms. Include referenced designs even without scenes.
 
 If a selected character no longer uses prior_form, omit that old range. Start the new form at the
@@ -55,8 +55,8 @@ or BATCH_END if still active. Absent characters carry automatically. Do not list
 Report ONLY inclusive paragraph ranges in reading order. Do not report events or actions.
 Each active range must have from and through. Use paragraph IDs supplied in this batch. Cite a
 short exact excerpt at the start when possible. One form may have many separated ranges.
-For the same character, ranges MUST NOT overlap, even across groups. With an open prior_form,
-the first range must start no later than the first selected appearance. Other gaps are allowed.
+For the same character, ranges MUST NOT overlap, including across roots. With an open prior_form,
+the first range must start no later than the first selected appearance. Maintain continuity for ongoing main characters even offscreen. Leave gaps only when genuinely unknown.
 For an isolated vision or flashback, split the ordinary range before and after it. For example:
 ordinary c1p1..c1p4 and c1p6..c1p10, vision c1p5..c1p5. A single paragraph uses equal endpoints.
 No need to reach the end of a chapter or batch. CHAPTER_START and CHAPTER_END refer to the
@@ -83,7 +83,7 @@ person. Do not repeat accepted records or invent roles merely to use them.
 
 SCENE_FORMS = """Use cast_versions in each scene to map visible character IDs to their own form IDs.
 Respect the inclusive intervals and the consciousness using each body. Omit uncertain selections.
-For multiple bodies of ONE identity together (e.g. clone, illusion and original), use simultaneous_forms with at least two
+Keep independent clones on separate cards with distinct IDs. For ONE identity in several visible forms (e.g. illusion and original), use simultaneous_forms with at least two
 distinct form IDs and exact citations in the scene chapter. Example fields within a scene:
 "cast_versions":{"C1":"F1"},"simultaneous_forms":{"C2":[{"id":"F1","anchor":"c1p3",
 "quote":"exact excerpt"},{"id":"F2","anchor":"c1p4","quote":"exact excerpt"}]}.
@@ -91,6 +91,8 @@ If a character or form was missed, include additional_forms using the forms sche
 within each owner. New ordinary people may omit forms.
 To correct incomplete ranges of an existing form, include only its character_id, id and full corrected
 ranges in additional_forms. Do not change an accepted design. Ranges MUST NOT overlap.
+If a garment has no clear owner, give clothing_assignments:[{"character_id":"C1","anchor":"c1p1",
+"prompt":"exact garment prompt","form_id":"F1"}]. Do not change an explicitly assigned garment.
 """
 
 
@@ -98,12 +100,15 @@ INCREMENTAL = """
 For prior_characters use their persistent id as observation ID. For existing forms you may
 omit repeated observations and forms and supply top-level ranges:[{"character_id":"P...","form_id":"V...",
 "from":"BATCH_START","through":"BATCH_END"}] using form_designs[].id. Still report new evidence.
-When a new form clarifies a provisional group or form, give concise descriptive labels via
-updates:[{"character_id":"P...","rename_groups":[{"id":"G...","name":"人类组"}],
-"rename_forms":[{"id":"V...","name":"人类"}],"new_forms":[]}].
-Only rename group_provisional or provisional entries. Preserve IDs and all other names.
-new_forms uses the forms schema with group_id for existing groups. Use supplied IDs, never guess.
-Use only one representation per form. Turn 2 uses the accepted IDs.
+For initial analysis update the forest with updates:[{"character_id":"P...","new_forms":[],
+"rename_forms":[{"id":"F1","name":"人类"}],"reparent":[{"id":"F2","parent_id":"F1","anchor":"...","quote":"..."}]}].
+All lists are optional. new_forms uses the forms schema; forward references are allowed. To insert an
+intermediate node, add it and reparent the child. Roots use parent_id:null. Give anchor and exact quote
+for every structural edit or non-provisional rename. merge_forms:[{source_id,target_id,anchor,quote}]
+only for evidence-proven identical designs, never bodies seen together. move_originals:[{original_id,
+form_id,anchor,quote}] only to correct ownership. Never delete history. Use one representation per form.
+For supplements only add missing forms; never change existing structure, labels or assignments.
+Turn 2 uses the accepted IDs.
 """
 
 
@@ -280,7 +285,9 @@ def reconcile_identity(key, entries):
 class CandidateAnalysis:
     def __init__(self, payload, instructions, passages, chapters, *, filter_candidates, saved=None, save=lambda data: None,
                  progress=lambda phase, session: None, token_count=len, window=1_000_000, design_catalog=None,
-                 earlier_passages=None, local_prior=None):
+                 earlier_passages=None, local_prior=None, history=()):
+        self.history = history
+        self.supplement = payload.get("supplement", False)
         self.filter_candidates = filter_candidates
         self.passages = passages
         self.chapters = chapters
@@ -464,8 +471,15 @@ class CandidateAnalysis:
         # before turn 2 can filter out one of two independent people sharing a name.
         used = set(names)
         for spelling, keys in names.items():
-            if len(keys) > 1 or spelling in ('unnamed', 'narrator'):
+            prior = self.prior.get(spelling, {})
+            new_clone = prior and not prior.get('independent_clone') and any(
+                obs.get('independent_clone') is True for key in keys for obs in grouped[key])
+            if len(keys) > 1 or spelling in ('unnamed', 'narrator') or new_clone:
                 for key in sorted(keys):
+                    if self.prior_ids.get(key) == spelling:
+                        if new_clone and any(row.get('independent_clone') for row in grouped[key]):
+                            raise ValueError('A clone needs a fresh ID separate from the original')
+                        continue
                     unique = f'{self.people[key]}（{key}）'
                     while name_key(unique) in used:
                         unique += '·2'
@@ -504,49 +518,22 @@ class CandidateAnalysis:
                 owners.setdefault(obs['id'], key)
         return owners
 
-    def _apply_renames(self, plan):
+    def _prepare(self, plan):
         self.catalog, self.form_updates = {}, []
         owners = self._owner_keys(plan)
-        changed = set()
-        self.renamed_groups, self.renamed_forms = {}, {}
+        self.edits = defaultdict(list)
         for request in rows(plan, 'updates') if 'updates' in plan else ():
             owner = request.get('character_id')
-            key = owners.get(owner) if label(owner) else None
-            if not key or not self.prior.get(key, {}).get('id'):
+            if not label(owner) or owner not in self.prior_ids:
                 raise ValueError('updates requires a supplied prior character ID')
-            known = self._catalog(key)
-            for field, identity, attr, flag in (
-                    ('rename_groups', 'group_id', 'group', 'group_provisional'),
-                    ('rename_forms', 'id', 'label', 'provisional')):
-                if field not in request:
-                    continue
-                for change in rows(request, field):
-                    source, target = change.get('id'), change.get('name')
-                    items = [d for d in known.values() if d.get(identity) == source]
-                    if (not label(source) or not label(target) or not items
-                            or any(not d.get(flag) for d in items)):
-                        raise ValueError(f'{field} requires a provisional ID of {owner} and a new name')
-                    if any(name_key(d.get(attr, '')) == name_key(target) for d in items):
-                        raise ValueError('A provisional rename requires a different descriptive name')
-                    if field == 'rename_groups' and any(
-                            d.get(identity) != source and name_key(d['group']) == name_key(target)
-                            for d in known.values()):
-                        raise ValueError('Cannot merge existing groups by renaming')
-                    for item in items:
-                        if attr == 'group':
-                            self.renamed_groups[key, item['group']] = target
-                        else:
-                            self.renamed_forms[key, item['group_id'], item['label']] = target
-                        item.update({attr: target, flag: False})
-                        changed.add((key, name_key(item['form'])))
-            pairs = {(name_key(d['group']), name_key(d.get('label', d['form']))) for d in known.values()}
-            if len(pairs) != len(known):
-                raise ValueError('A renamed form would duplicate a name within its group')
-        for key, ref in sorted(changed):
-            design = self.catalog[key][ref]
-            self.form_updates.append(dict(name=self.prior[key]['name'], form=design['form'],
-                                          **{k: design[k] for k in ('group', 'label', 'group_provisional',
-                                                                     'provisional') if k in design}))
+            if request.keys() - {'character_id', 'new_forms', 'rename_forms', 'reparent',
+                                 'merge_forms', 'move_originals'}:
+                raise ValueError('Unknown tree operation. Use only the supplied tree update schema.')
+            for field in ('rename_forms', 'reparent', 'merge_forms', 'move_originals'):
+                for change in rows(request, field) if field in request else ():
+                    if self.supplement:
+                        raise ValueError('Supplements cannot change existing designs')
+                    self.edits[owner].append((field, change))
         return owners
 
     def _context_quote(self, anchor, name):
@@ -562,7 +549,7 @@ class CandidateAnalysis:
             plan.setdefault('observations', [])
         if plan.get('forms') is None:
             plan['forms'] = []
-        owners = self._apply_renames(plan)
+        owners = self._prepare(plan)
         if not isinstance(plan['forms'], list):
             raise ValueError('forms must be an array')
         if 'updates' not in plan and 'ranges' not in plan and not self.prior_ids:
@@ -574,17 +561,20 @@ class CandidateAnalysis:
                 raise ValueError('Use the supplied character_id for prior ranges')
             return key
 
-        renames = []
+        retained = []
         for update in rows(plan, 'updates') if 'updates' in plan else ():
             owner = update['character_id']
             if 'new_forms' in update:
+                existing = {d['id'] for d in self._catalog(owners[owner]).values()}
                 for form in rows(update, 'new_forms'):
+                    if form.get('character_id', owner) != owner or form.get('id') in existing:
+                        raise ValueError('new_forms requires fresh IDs within the updated character')
                     plan['forms'].append(dict(form, character_id=owner))
-            if update.get('rename_groups') or update.get('rename_forms'):
-                renames.append({k: v for k, v in update.items() if k in (
-                    'character_id', 'rename_forms', 'rename_groups')})
-        if renames:
-            plan['updates'] = renames
+            operations = {k: v for k, v in update.items() if k != 'new_forms'}
+            if len(operations) > 1:
+                retained.append(operations)
+        if retained:
+            plan['updates'] = retained
         else:
             plan.pop('updates', None)
         index = defaultdict(list)
@@ -594,28 +584,6 @@ class CandidateAnalysis:
                 raise ValueError('forms requires character_id')
             if label(fid):
                 index[owner, fid].append(form)
-            if owner not in owners:
-                continue
-            key = owners[owner]
-            designs = self._catalog(key).values()
-            if label(form.get('group')):
-                form['group'] = self.renamed_groups.get((key, form['group']), form['group'])
-            if 'group_id' in form:
-                group_id = form.pop('group_id')
-                group = next((d['group'] for d in designs if d.get('group_id') == group_id), None)
-                if not label(group_id) or not group or form.get('group', group) != group:
-                    raise ValueError('Use a valid group_id within this character')
-                form['group'] = group
-            if self.renamed_forms:
-                gid = next((d.get('group_id') for d in designs if d['group'] == form.get('group')), None)
-                for field in ('name', 'parent_name'):
-                    if label(form.get(field)):
-                        form[field] = self.renamed_forms.get((key, gid, form[field]), form[field])
-            if label(form.get('parent_id')) and 'parent_name' not in form:
-                parent = next((d for d in designs if d.get('id') == form['parent_id']), None)
-                if parent:
-                    form.pop('parent_id')
-                    form['parent_name'] = parent.get('label', parent['form'])
 
         for span in rows(plan, 'ranges') if 'ranges' in plan else ():
             owner, fid = span.pop('character_id', None), span.pop('form_id', None)
@@ -635,7 +603,7 @@ class CandidateAnalysis:
                 quote = span.get('quote')
                 if not self.cited(anchor, quote):
                     quote = self._context_quote(anchor, self.prior[key]['name'])
-                row = dict(character_id=owner, id=fid, group=design['group'],
+                row = dict(character_id=owner, id=fid,
                            name=design.get('label', design['form']), ranges=[], anchor=anchor, quote=quote)
                 matches.append(row)
                 plan['forms'].append(row)
@@ -643,6 +611,17 @@ class CandidateAnalysis:
                 raise ValueError(f'Ambiguous incremental range for {owner}/{fid}')
             matches[0]['ranges'].append(span)
         plan.pop('ranges', None)
+        for form in plan['forms']:
+            form.setdefault('ranges', [])
+        for owner, changes in self.edits.items():
+            if not any(f['character_id'] == owner for f in plan['forms']):
+                # A structural correction may be the only evidence in this batch.
+                key = self.prior_ids[owner]
+                design = next(iter(self._catalog(key).values()))
+                anchor = changes[0][1].get('anchor', self.ids[0])
+                plan['forms'].append(dict(character_id=owner, id=design['id'], name=design['label'],
+                                          anchor=anchor, quote=self._context_quote(anchor, self.prior[key]['name']),
+                                          ranges=[]))
         observed = {o['id'] for o in plan['observations'] if label(o.get('id'))}
         for form in plan['forms']:
             owner = form['character_id']
@@ -662,8 +641,12 @@ class CandidateAnalysis:
             catalog = self._catalog(key) if self.scopes[owner] is None else {}
             active = prior.get('prior_form') or {}
             existing = catalog.get(name_key(active.get('name', '')))
-            if not existing and not active and len(catalog) == 1:
-                existing = next(iter(catalog.values()))
+            if not existing and not active:
+                if len(catalog) == 1:
+                    existing = next(iter(catalog.values()))
+                else:
+                    existing = next((d for d in catalog.values() if d.get('label') == '普通形态'
+                                     and not d.get('parent_id')), None)
             design = existing or active
             anchor = min((o['anchor'] for o in data['observations'] if o['id'] == owner), key=self.positions.get)
             quote = self._context_quote(anchor, name)
@@ -672,7 +655,7 @@ class CandidateAnalysis:
             if active.get('at_boundary'):
                 end = 'BATCH_END'
             data['forms'].append(dict(character_id=owner, name=design.get('label') or design.get('form')
-                                      or design.get('name') or '普通形态', group=design.get('group') or '默认形态组',
+                                      or design.get('name') or '普通形态', id=design.get('id'),
                                       anchor=anchor, quote=quote, ranges=[{'from': start, 'through': end}]))
 
     def _collect_forms(self, data):
@@ -684,6 +667,8 @@ class CandidateAnalysis:
         for i, row in enumerate(rows(data, 'forms')):
             owner, fid = row.get('character_id'), row.get('id')
             row['anchor'] = self.nearby_citation(row.get('anchor'), row.get('quote'))
+            for field in ('group', 'group_provisional'):
+                row.pop(field, None)
             if not label(owner) or owner not in self.people:
                 raise ValueError(f'forms[{i}] requires a valid character_id')
             if fid not in (None, '') and not label(fid):
@@ -692,6 +677,7 @@ class CandidateAnalysis:
                     or not isinstance(row.get('appearance', ''), str)):
                 raise ValueError(f'forms[{i}] requires an exact anchor/quote and string appearance')
             self.check_viewpoint(owner, row['anchor'])
+            row.setdefault('ranges', [])
             spans = list(rows(row, 'ranges'))
             fields = {k: v for k, v in row.items() if k not in ('id', 'ranges')}
             signature = json.dumps(fields, sort_keys=True, ensure_ascii=False)
@@ -714,6 +700,9 @@ class CandidateAnalysis:
             if not row.get('id'):
                 anonymous[row['character_id']].append(row)
         counters = Counter()
+        for owner, person in self.people.items():
+            if self.scopes[owner] is None:
+                reserved[owner].update(d.get('id') for d in self._catalog(name_key(person)).values())
         for row in definitions.values():
             owner, fid = row['character_id'], row.get('id')
             if not fid or (owner, fid) in self.forms:
@@ -731,7 +720,9 @@ class CandidateAnalysis:
 
         self.form_choices = choices
         data['forms'] = list(self.forms.values())
-        for (owner, _), row in self.forms.items():
+        for (owner, fid), row in self.forms.items():
+            if (owner, fid) in self.accepted_ids:
+                continue  # New turn-two ID collisions cannot redirect already verified parent/body edges.
             parent = row.get('parent_id')
             if label(parent):
                 row['parent_id'] = self._resolve_id(owner, parent, child=row)
@@ -747,9 +738,9 @@ class CandidateAnalysis:
         if len(candidates) == 1:
             return candidates[0]['id']
         if child is not None:
-            candidates = [row for row in candidates if row is not child and row.get('group') == child.get('group')]
+            candidates = [row for row in candidates if row is not child]
         if body is not None:
-            for hint, field in (('form_name', 'name'), ('group', 'group'), ('anchor', 'anchor'), ('quote', 'quote')):
+            for hint, field in (('form_name', 'name'), ('anchor', 'anchor'), ('quote', 'quote')):
                 if label(body.get(hint)):
                     candidates = [row for row in candidates if row.get(field) == body[hint]]
         if scene is not None and len(candidates) > 1:
@@ -760,129 +751,22 @@ class CandidateAnalysis:
             raise ValueError(f'Ambiguous reference {owner}/{fid}. Give each distinct form its own ID and update references.')
         return candidates[0]['id']
 
-    @staticmethod
-    def _single_form_defaults(row, prior, catalog):
-        active = prior.get('prior_form')
-        if active and any(span.get('from') == 'BATCH_START' for span in row['ranges']):
-            active = next((item for item in catalog if item['form'] == active.get('name')), active)
-            # An explicit continuation refers to an existing design, even when the
-            # prompt budget omitted the full catalog.
-            defaults = {'name': active.get('label') or active.get('form') or active.get('name'),
-                        'group': active.get('group')}
-        elif not (catalog or active or prior.get('appearance_versions')):
-            defaults = {'name': '普通形态', 'group': '默认形态组'}
-        else:
-            return
-        for field, value in defaults.items():
-            if row.get(field) in (None, '') and value:
-                row[field] = value
-
     def _forms(self, data):
         by_owner = self._collect_forms(data)
-        parents = {}
-        known = {}
-        for owner, name in self.people.items():
-            if owner not in by_owner:
-                raise ValueError(f'{owner} needs a form, use ranges:[] for a reference-only design')
-            prior = self.prior.get(name_key(name), {}) if self.scopes[owner] is None else {}
-            known[owner] = {}
-            reserved = set()
-            catalog = list(self._catalog(name_key(name)).values()) if self.scopes[owner] is None else []
-            if len(by_owner[owner]) == 1:
-                _, sole = by_owner[owner][0]
-                self._single_form_defaults(sole, prior, catalog)
-            for item in catalog:
-                ref = item['form']
-                known[owner][name_key(item['group']), name_key(item.get('label', ref))] = item
-                reserved.add(name_key(ref))
-                if item.get('parent'):
-                    parents[owner, name_key(ref)] = (owner, name_key(item['parent']))
-            # Keep the original reference for old sessions and disambiguate homonyms by group.
-            seen = set()
-            for fid, row in by_owner[owner]:
-                if not label(row.get('name')) or not label(row.get('group')):
-                    raise ValueError(f'{owner}/{fid} needs a form name and group. Reuse existing labels when applicable.')
-                pair = name_key(row['group']), name_key(row['name'])
-                if pair in seen:
-                    raise ValueError(f'{owner}/{fid} conflicting same-group form name. Use distinct names or combine ranges.')
-                seen.add(pair)
-                previous = known[owner].get(pair)
-                ref = previous['form'] if previous else row['name']
-                if not previous and name_key(ref) in reserved:
-                    ref = f"{row['group']} / {row['name']}"
-                    while name_key(ref) in reserved:
-                        ref += '·2'
-                reserved.add(name_key(ref))
-                self.references[owner, fid] = ref
-        group_ids = {owner: {group: d['group_id'] for (group, _), d in entries.items() if d.get('group_id')}
-                     for owner, entries in known.items()}
+        self.forest = analysis_tree.Forest(self, by_owner)
         intervals = defaultdict(list)
         for (owner, fid), row in self.forms.items():
-            name = self.people[owner]
-            ref = self.references[owner, fid]
-            design = dict(name=name, form=ref, label=row['name'], group=row['group'], anchor=row['anchor'])
-            current_group = name_key(row['group'])
-            member = next((item for (group, _), item in known[owner].items() if group == current_group), {})
-            previous = known[owner].get((current_group, name_key(row['name'])), {})
-            design['id'] = previous.get('id') or stable_id('V', name_key(name), name_key(ref))
-            if current_group not in group_ids[owner]:
-                group_id = stable_id('G', name_key(name), current_group)
-                # A renamed group may still own the ID derived from its former label.
-                if group_id in group_ids[owner].values():
-                    group_id = stable_id('G', name_key(name), current_group, name_key(ref))
-                group_ids[owner][current_group] = group_id
-            design['group_id'] = group_ids[owner][current_group]
-            if 'group_provisional' in member:
-                design['group_provisional'] = member['group_provisional']
-            elif not member and row['group'] == '默认形态组':
-                design['group_provisional'] = True
-            if row.get('appearance'):
-                design['appearance'] = row['appearance']
-            key = owner, name_key(ref)
-            if 'provisional' in previous:
-                design['provisional'] = previous['provisional']
-            elif not known[owner] and len(by_owner[owner]) == 1 and row['name'] == '普通形态':
-                design['provisional'] = True
-            parent_id = row.get('parent_id')
-            parent_name = row.get('parent_name')
-            if parent_id is not None:
-                parent = self.forms.get((owner, parent_id)) if label(parent_id) else None
-                if not parent or parent['group'] != row['group'] or parent_name is not None:
-                    raise ValueError(f'{owner}/{fid} parent_id must refer to a form in the same group')
-                design['parent'] = self.references[owner, parent_id]
-            elif parent_name is not None:
-                parent = known[owner].get((name_key(row['group']), name_key(parent_name))) if label(parent_name) else None
-                if not parent or parent['group'] != row['group']:
-                    raise ValueError(f'{owner}/{fid} parent_name must refer to a prior form in this group')
-                design['parent'] = parent['form']
-            elif previous.get('parent'):
-                design['parent'] = previous['parent']
-            if previous and design.get('parent') != previous.get('parent'):
-                raise ValueError(f'{owner}/{fid} preserve the existing parent of {row["name"]}')
-            if design.get('parent'):
-                parents[key] = (owner, name_key(design['parent']))
-            body = row.get('body_reference')
-            if body is not None:
-                if not isinstance(body, dict):
-                    raise ValueError('body_reference must give character_id and form_id')
-                other, source = body.get('character_id'), body.get('form_id')
-                if (not label(other) or not label(source) or other == owner or (other, source) not in self.forms
-                        or design.get('parent')):
-                    raise ValueError(f'{owner}/{fid} needs a different body owner and their source form ID')
-                source_form = self.forms[other, source]
-                design['body_reference'] = dict(name=self.people[other], form=self.references[other, source],
-                                                anchor=source_form['anchor'])
-                parents[key] = (other, name_key(self.references[other, source]))
-            self.designs.append(design)
             for span in rows(row, 'ranges'):
                 self._interval(owner, row, span, intervals)
-        check_parents(parents)
-        for owner in self.people:
-            spans = sorted(intervals[owner])
+        for owner, values in intervals.items():
+            spans = sorted(values)
             for previous, current in zip(spans, spans[1:]):
                 if current[0] <= previous[1]:
                     raise ValueError(f'{owner} {previous[2]} and {current[2]} overlap at {current[3]}. '
-                                     'Split inclusive ranges. Gaps are allowed.')
+                                     'Split inclusive ranges.')
+        # Wait for the accepted scene before inferring ownership. A range correction in
+        # turn two must not turn a provisional guess into an explicit assignment.
+        self.forest.assign_clothes(data['observations'])
 
     def _interval(self, owner, row, span, intervals):
         for obsolete in ('action', 'duration_hint', 'inferred'):
@@ -896,7 +780,8 @@ class CandidateAnalysis:
         continues = last == 'BATCH_END'
         if carried:
             prior = self.prior.get(name_key(name), {}).get('prior_form', {})
-            if self.scopes[owner] or name_key(prior.get('name', '')) != name_key(ref):
+            if (self.scopes[owner] or not prior.get('at_boundary') or
+                    self.forest.redirect(owner, prior.get('name', '')) != name_key(ref)):
                 raise ValueError(f'{owner}/{fid} BATCH_START requires matching prior_form, otherwise use paragraph ID')
             first = next(iter(self.positions))
         elif first == 'CHAPTER_START':
@@ -933,6 +818,7 @@ class CandidateAnalysis:
         """Validate the provisional roster and freeze the accepted positions for turn 2."""
         if not isinstance(reply, dict):
             raise ValueError('Turn 1 needs a JSON object with scene_candidates and observations')
+        self.accepted_ids = set()
         plan = clean_reply(reply, {'scene_candidates', 'observations', 'forms', 'skipped_scenes', 'updates', 'ranges'})
         candidates = []
         seen = set()
@@ -1023,7 +909,8 @@ class CandidateAnalysis:
         """Accept final frames in candidate order. Only turn 2 determines visibility."""
         if not isinstance(reply, dict):
             raise ValueError('Turn 2 needs a JSON object with scenes')
-        data = clean_reply(reply, {'scenes', 'additional_observations', 'additional_forms', 'earlier_observations'})
+        data = clean_reply(reply, {'scenes', 'additional_observations', 'additional_forms',
+                                   'earlier_observations', 'clothing_assignments'})
         anchors = dict.fromkeys(row['anchor'] for row in selection['scene_candidates'])
         by_anchor = {}
         visible = set()
@@ -1047,6 +934,7 @@ class CandidateAnalysis:
         if 'additional_observations' in data:
             data['observations'].extend(rows(data, 'additional_observations'))
         data['forms'] = deepcopy(selection.get('forms', []))
+        self.accepted_ids = {(f['character_id'], f['id']) for f in data['forms']}
         if self.versions and 'additional_forms' in data:
             known = {(row['character_id'], row['id']): row for row in data['forms']}
             changed = set()
@@ -1063,7 +951,7 @@ class CandidateAnalysis:
                     known[key]['ranges'] = form['ranges']
                 elif form != known[key]:
                     original = known[key]
-                    if all(form.get(k) == original.get(k) for k in ('group', 'name')):
+                    if form.get('name') == original.get('name'):
                         fields = (form.keys() | original.keys()) - {'ranges'}
                         if any(form.get(k) != original.get(k) for k in fields):
                             raise ValueError(f'{key} cannot overwrite an accepted form. Use a fresh form ID.')
@@ -1073,6 +961,7 @@ class CandidateAnalysis:
 
         # Filter extra people before validating their profiles, keeping required body donors.
         used = set(visible)
+        used.update(item['character_id'] for item in selection.get('updates', []))
         forms = list(rows(data, 'forms')) if self.versions else []
         donors = defaultdict(set)
         for form in forms:
@@ -1089,7 +978,7 @@ class CandidateAnalysis:
                                          if label(o.get('id')) and o['id'] in used],
                 'forms': [f for f in forms if label(f.get('character_id')) and f['character_id'] in used]}
         if self.versions:
-            self._apply_renames(selection)
+            self._prepare(selection)
         self.validate_characters(data)
         if self.versions:
             first_ranges = {}
@@ -1141,10 +1030,10 @@ class CandidateAnalysis:
                     fid = body.get('id') if isinstance(body, dict) else None
                     if label(fid):
                         fid = self._resolve_id(key, fid, body=body)
-                    if (label(fid) and (key, fid) in self.forms and self.cited(body.get('anchor'), body.get('quote'))
+                    if (label(fid) and (key, fid) in self.references and self.cited(body.get('anchor'), body.get('quote'))
                             and self.chapters[body['anchor']] == self.chapters[anchor]):
                         bodies.append({**body, 'id': fid, 'name': self.references[key, fid]})
-                if len(bodies) < 2 or len(bodies) != len(items) or len({b['id'] for b in bodies}) != len(bodies):
+                if len(bodies) < 2 or len(bodies) != len(items) or len({b['name'] for b in bodies}) != len(bodies):
                     raise ValueError(f'{anchor} invalid simultaneous forms for {key}')
                 mapped.setdefault('simultaneous_forms', {})[names[key]] = bodies
             scenes.append(mapped)
@@ -1163,10 +1052,21 @@ class CandidateAnalysis:
                     and quote in self.excerpts.get(pid, '') and isinstance(row.get('appearance', ''), str)):
                 earlier.append(dict(name=self.people[key], anchor=pid, identity_kind='named', aliases=[],
                                     narrates=False, appearance=row.get('appearance', ''), clothes=row.get('clothes', [])))
+        if self.versions:
+            for assignment in rows(data, 'clothing_assignments') if 'clothing_assignments' in data else ():
+                owner = assignment.get('character_id')
+                fid = assignment.get('form_id')
+                matches = [item for obs in observations if obs.get('id') == owner
+                           and obs['anchor'] == assignment.get('anchor') for item in obs.get('clothes', [])
+                           if item.get('prompt') == assignment.get('prompt') and not item.get('form_id')]
+                if not label(fid) or not label(owner) or len(matches) != 1:
+                    raise ValueError('Give one exact unassigned garment and a current form_id')
+                matches[0]['form_id'] = fid
+            self.forest.assign_clothes([r for r in observations if r.get('id')] + earlier, scenes)
         active = {self.people[key] for key in visible}
         return dict(scenes=scenes, observations=observations, skipped_scenes=selection.get('skipped_scenes'),
                     earlier_observations=earlier,
                     identity_scopes={self.people[k]: scope for k, scope in self.scopes.items() if scope},
                     form_designs=self.designs,
-                    form_updates=[item for item in self.form_updates if item['name'] in active],
+                    form_updates=self.form_updates,
                     form_ranges=[r for r in self.ranges if r['name'] in active])

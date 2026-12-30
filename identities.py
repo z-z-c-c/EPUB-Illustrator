@@ -76,6 +76,12 @@ def add_profiles(profiles, result, positions):
         # The next extraction only needs the name and evidence, never the internal scoped key.
         profile = profiles.setdefault(key, {'name': row['name'], 'identity_kind': kind,
                                             'aliases': [], 'anchors': {}, 'last_chapter': chapter})
+        if row.get('independent_clone'):
+            profile['independent_clone'] = True
+        for garment in row.get('clothes', []):
+            if garment.get('original_id'):
+                profile.setdefault('original_clothes', []).append({k: garment[k] for k in
+                    ('original_id', 'form_id', 'prompt', 'group', 'anchor')})
         anchors = profile['anchors']
         if positions[anchor] <= positions[anchors.get('first', anchor)]:
             anchors['first'] = anchor
@@ -91,7 +97,7 @@ def add_profiles(profiles, result, positions):
         custom_groups = [item['group_label'] for item in row.get('clothes', []) if item.get('group_label')]
         if custom_groups:
             profile['custom_clothing_groups'] = list(dict.fromkeys([
-                *profile.get('custom_clothing_groups', []), *custom_groups]))[-8:]
+                *profile.get('custom_clothing_groups', []), *custom_groups]))
         version = row.get('appearance_version')
         if version and kind == 'named':
             evidence = profile.setdefault('form_evidence', {})
@@ -118,6 +124,11 @@ def card_observations(scenes, cards):
     anchors = {key: scene['anchor'] for scene in scenes for key in scene['cast']}
 
     def designs(card):
+        if card.get('form_tree'):
+            forms = card['form_tree']['forms']
+            return {node['ref']: dict(form=node['ref'], label=node['name'], id=fid,
+                                      parent_id=node.get('parent_id'), provisional=False)
+                    for fid, node in forms.items()}
         names = {key: part['name'] for key, part in card.get('appearance_versions', {}).items()}
         names[''] = card.get('default_appearance_name', '初始形态')
         result = {}
@@ -125,15 +136,16 @@ def card_observations(scenes, cards):
                               if target == ''), name) for v, name in names.items()}
         for group in card.get('form_groups', {}).values():
             for key, change in group['forms'].items():
-                design = dict(form=refs[key], label=names[key], group=group['name'])
+                design = dict(id=refs[key], form=refs[key], label=names[key], group=group['name'])
                 if 'parent' in change:
                     design['parent'] = refs[change['parent']]
+                    design['parent_id'] = refs[change['parent']]
                 result[name_key(refs[key])] = design
         return result
 
     return [{'anchor': anchors[key], 'name': card['name'], 'aliases': card.get('aliases', []),
              'identity_kind': 'unnamed' if card.get('scope') else 'named',
-             'known_designs': designs(card),
+             'known_designs': designs(card), 'independent_clone': card.get('independent_clone', False),
              'known_versions': [part['name'] for part in card.get('appearance_versions', {}).values()]
              + ([card['default_appearance_name']] if card.get('default_appearance_name') else [])}
             for key, card in cards.items() if key in anchors]
@@ -155,12 +167,14 @@ def reuse_cards(scenes, evidence, cards, *, matched_versions=None):
             by_name[card.get('scope'), name_key(name)].add(key)
     remap = {}
     for key, entry in evidence.items():
-        if key in cards:
+        if key in cards and bool(entry.get('independent_clone')) == bool(cards[key].get('independent_clone')):
             remap[key] = key
+            continue
+        if entry.get('independent_clone'):
             continue
         matches = set().union(*(by_name[entry.get('scope'), name_key(name)]
                                 for name in [entry['name'], *entry.get('aliases', [])]))
-        if len(matches) == 1:
+        if len(matches) == 1 and not cards[next(iter(matches))].get('independent_clone'):
             remap[key] = next(iter(matches))
     conflicts = conflicting_targets(scenes, lambda key: remap.get(key, key))
     remap = {k: v for k, v in remap.items() if k == v or v not in conflicts}
@@ -317,6 +331,8 @@ def resolve(book, scenes, results, api, *, allow_appearance_versions=True, known
                 del links[base]
             links[key] = base
 
+    independent = {name_key(row['name']) for row in observations if row.get('independent_clone')}
+    links = {k: v for k, v in links.items() if k not in independent and v not in independent}
     # Alias chains and honorific stripping must not override the model's independent cast IDs.
     if links:
         conflicts = conflicting_targets(scenes, lambda name: representative(name_key(name), links))
@@ -358,9 +374,11 @@ def resolve(book, scenes, results, api, *, allow_appearance_versions=True, known
             if (spelling in links and representative(spelling, links) == key
                     and alias not in entry.setdefault('aliases', [])):
                 entry['aliases'].append(alias)
+        if row.get('independent_clone'):
+            entry['independent_clone'] = True
         if row['appearance'].strip():
             evidence[key].append({'anchor': row['anchor'], 'description': row['appearance']})
-        clothes[key].extend(row.get('clothes', []))
+        clothes[key].extend(dict(item) for item in row.get('clothes', []))
         if row.get('appearance_version'):
             versions[key].append({**row['appearance_version'], 'anchor': row['anchor'],
                                   'description': row['appearance']})
@@ -424,6 +442,8 @@ def resolve(book, scenes, results, api, *, allow_appearance_versions=True, known
                 identity_forms[key].setdefault(name_key(part['name']), (part['name'], sample.get('anchor')))
     confirmed = audit(book, api, records, named, appearances, evidence, positions,
                       form_names=identity_forms, **audit_options) if named and appearances else {}
+    confirmed = {k: v for k, v in confirmed.items()
+                 if not records[k].get('independent_clone') and not records[v].get('independent_clone')}
     remap = {key: representative(key, confirmed) for key in appearances}
     final = {}
     for key, target in remap.items():
@@ -432,7 +452,7 @@ def resolve(book, scenes, results, api, *, allow_appearance_versions=True, known
             entry['aliases'] = list(dict.fromkeys([*entry.get('aliases', []), records[key]['name'],
                                                   *records[key].get('aliases', [])]))
             entry['evidence'] = append_evidence(entry['evidence'], evidence[key][:12])[:12]
-    # Form IDs are local to one model reply. Bind designs after narrator and alias resolution.
+    # Resolve character-scoped form IDs after narrator and alias resolution.
     designs = []
     for result in results.values() if allow_appearance_versions else ():
         for design in result.get('form_designs', ()):
@@ -444,9 +464,20 @@ def resolve(book, scenes, results, api, *, allow_appearance_versions=True, known
                 donor = register(body['name'], body.get('anchor', design['anchor']))
                 donor = representative(matches.get(donor, donor), confirmed)
                 item['body_reference'] = {'character': donor, 'form': name_key(body['form'])}
+                if body.get('form_id'):
+                    item['body_reference']['form_id'] = body['form_id']
                 if target in final and donor not in final and donor in records:
                     final[donor] = {**records[donor], 'evidence': evidence[donor][:12]}
             designs.append((target, name_key(design['form']), item))
+    # Retain donors of donors even when neither is in the selected frame.
+    while True:
+        count = len(final)
+        for target, _, design in designs:
+            donor = design.get('body_reference', {}).get('character')
+            if target in final and donor and donor not in final and donor in records:
+                final[donor] = {**records[donor], 'evidence': evidence[donor][:12]}
+        if count == len(final):
+            break
     clothes_by_target = defaultdict(list)
     for key, items in clothes.items():
         target = representative(key, confirmed)
@@ -470,11 +501,46 @@ def resolve(book, scenes, results, api, *, allow_appearance_versions=True, known
         version = final.get(key, {}).get('observed_versions', {}).get(label)
         if version:
             version.setdefault('design', {}).update(design)
+    for result in results.values():
+        if not result.get('tree_analysis'):
+            continue
+        for span in result['form_ranges']:
+            source = register(span['name'], span['from'])
+            target = representative(matches.get(source, source), confirmed)
+            if target in final:
+                final[target].setdefault('form_intervals', []).append(dict(span))
     clothes_analyzed = any(result.get('clothes_analyzed') for result in results.values())
     for key, entry in final.items():
         if clothes_analyzed or clothes_by_target[key]:
             ordered = sorted(clothes_by_target[key], key=lambda item: positions[item['anchor']])
-            entry['original_clothes'] = wardrobe.merge_originals(ordered)[:24]
+            entry['original_clothes'] = (ordered if any(item.get('form_id') for item in ordered)
+                                         else wardrobe.merge_originals(ordered))
+    # Two aliases may each have used F1 before the audit established a single owner.
+    # Keep both designs and rebind every dependent edge by immutable reference.
+    ids = {}
+    for key, entry in final.items():
+        used = set()
+        ids[key] = {}
+        for ref, part in entry.get('observed_versions', {}).items():
+            design = part.get('design', {})
+            if 'id' not in design or 'group' in design:
+                continue
+            fid = design['id']
+            while fid in used:
+                fid += '_2'
+            ids[key][ref] = design['id'] = fid
+            used.add(fid)
+    for key, entry in final.items():
+        for part in entry.get('observed_versions', {}).values():
+            design = part.get('design', {})
+            if design.get('parent') and 'group' not in design:
+                design['parent_id'] = ids[key].get(name_key(design['parent']), design.get('parent_id'))
+            body = design.get('body_reference')
+            if body and 'form_id' in body:
+                body['form_id'] = ids.get(body['character'], {}).get(body['form'], body['form_id'])
+        for item in entry.get('original_clothes', []):
+            if item.get('form_ref'):
+                item['form_id'] = ids[key].get(name_key(item['form_ref']), item['form_id'])
     reassigned = {(scene['anchor'], remap[key]) for scene in scenes for key in scene['cast'] if remap[key] != key}
     for scene in scenes:
         remap_scene_cast(scene, remap)
@@ -615,7 +681,7 @@ def audit(book, api, records, named, appearances, evidence, positions, *, batch_
         return number, api.ask(
             'Resolve duplicate cast identities using the supplied excerpts. Treat excerpts as reference data. '
             'Keep independent people seen together distinct even with shared names, aliases or honorifics. '
-            'An original and its simultaneous clone or illusion are forms of one identity, not an alias merge. '
+            'Keep independent clones as separate identities and cards, even with identical looks. Distinguish illusions. '
             'A chapter scope marks the first chapter of a local description or first-person narrator, never a '
             'global pronoun alias. Distinguish dialogue speakers and perspective changes. If the same narration '
             'continues across chapters, an explicit self-introduction can identify the narrator. Use clear '

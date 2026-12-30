@@ -7,6 +7,7 @@ from collections import Counter, defaultdict
 
 import form_inheritance
 import novel_analysis
+import tree_cards
 import wardrobe
 from form_timeline import ACTIONS, NEEDS_FORM
 from identities import PRONOUNS, character_name, name_key
@@ -14,7 +15,7 @@ from providers import JSON_INSTRUCTION, prompt_text
 
 
 # Changing the wire format must invalidate incomplete requests, not completed scopes.
-ANALYSIS_VERSION = 7
+ANALYSIS_VERSION = 8
 
 DEFAULT_GUIDE = (
     'Describe visible subjects, action, camera, lighting and setting. '
@@ -192,6 +193,7 @@ def extraction_instructions(payload):
     if payload.get('analysis_version') == ANALYSIS_VERSION:
         rules = (novel_analysis.CANDIDATES
                  + CLOTHING_RULES.replace('Keep the same name and identity kind. ', '')
+                                 .replace(' (up to 12 per character per request)', '')
                  + EXTRACTION_ADDENDUM.replace('both cast and observations', 'observations')
                  + QUOTA_RULES.replace('A group with a zero target can still contribute observations.',
                                        'Do not select candidates for groups with zero target.')
@@ -386,11 +388,17 @@ def extraction_profile(profile, prior_form=None):
         entry['identity_evidence'] = profile['identity_evidence']['quote']
     if profile.get('custom_clothing_groups'):
         entry['custom_clothing_groups'] = profile['custom_clothing_groups']
+    if profile.get('independent_clone'):
+        entry['independent_clone'] = True
+    if profile.get('original_clothes'):
+        entry['original_clothes'] = profile['original_clothes']
     if profile.get('appearance_versions'):
         entry['appearance_versions'] = profile['appearance_versions']
     if profile.get('form_designs'):
         catalog = profile['form_designs']
-        entry['form_designs'] = list(catalog.values())
+        entry['form_designs'] = [{k: v for k, v in d.items() if k in (
+            'id', 'form', 'label', 'parent_id', 'provisional', 'appearance', 'body_reference')}
+            for d in catalog.values()]
         if 'appearance_versions' in entry:
             entry['appearance_versions'] = [catalog.get(name_key(ref), {}).get('label', ref)
                                             for ref in entry['appearance_versions']]
@@ -407,7 +415,7 @@ def with_character_profiles(payload, profiles, settings, *, prior_forms=None, fo
         payload, ratio, extraction_instructions(payload)))
     roster = []
     incremental = (payload.get('analysis_version') == ANALYSIS_VERSION
-                   and payload['scene_request'].get('appearance_versions') and not payload.get('supplement'))
+                   and payload['scene_request'].get('appearance_versions'))
     prefix = estimate_tokens(json.dumps({'prior_characters': []}), ratio)
     separator = estimate_tokens(', ', ratio)
     used = prefix
@@ -418,27 +426,35 @@ def with_character_profiles(payload, profiles, settings, *, prior_forms=None, fo
         prior = (prior_forms or {}).get(key) if named else None
         if prior and payload.get('analysis_version') == ANALYSIS_VERSION:
             # Older checkpoints can have a restoration stack. Only carry the visible form.
-            prior = {k: v for k, v in prior.items() if k in ('name', 'group', 'label', 'anchor', 'quote', 'at_boundary')}
+            prior = {k: v for k, v in prior.items() if k in ('name', 'id', 'label', 'anchor', 'quote', 'at_boundary')}
         history = (form_history or {}).get(key) if named else None
         entry = extraction_profile(profile, prior)
         if incremental and named and entry.get('form_designs'):
             entry['id'] = novel_analysis.stable_id('P', key)
+            for design in entry['form_designs']:
+                body = design.get('body_reference')
+                if body and body.get('name') and body.get('form_id'):
+                    design['body_reference'] = {
+                        'character_id': novel_analysis.stable_id('P', name_key(body['name'])),
+                        'form_id': body['form_id']}
             if prior:
                 current = profile['form_designs'].get(name_key(prior['name']))
                 if current:
-                    prior.update({k: current[k] for k in ('group', 'label') if k in current})
+                    prior.update({k: current[k] for k in ('id', 'label') if k in current})
         options = [entry]
         if entry.get('form_designs'):
             options.append({**entry, 'form_designs': [
-                {k: v for k, v in item.items() if k in ('form', 'label', 'group', 'parent', 'id', 'group_id',
-                                                      'group_provisional', 'provisional')}
+                {k: v for k, v in item.items() if k in ('form', 'label', 'parent_id', 'id', 'provisional')}
                 for item in entry['form_designs']]})
         if history:
             options.insert(0, {**entry, 'form_history': history})
+        if entry.get('original_clothes'):
+            options.append({k: v for k, v in options[-1].items() if k != 'original_clothes'})
         if prior:
-            compact = {field: prior[field] for field in ('name', 'group', 'label', 'at_boundary') if field in prior}
+            compact = {field: prior[field] for field in ('name', 'id', 'label', 'at_boundary') if field in prior}
             options.append({k: v for k, v in entry.items() if k != 'form_designs'})
-            options.append({'name': entry['name'], 'identity_kind': 'named', 'aliases': [], 'prior_form': compact})
+            options.append({'name': entry['name'], 'identity_kind': 'named', 'aliases': [], 'prior_form': compact,
+                            **({'id': entry['id']} if 'id' in entry else {})})
         for option in options:
             # Each entry is separated by JSON punctuation, so its token cost is additive.
             cost = estimate_tokens(json.dumps(option, ensure_ascii=False), ratio) + (separator if roster else 0)
@@ -1044,6 +1060,8 @@ def extract(api, payload, *, batch_number=None, batch_total=None, settings=None,
                                      'identity_kind': kind,
                                      'narrates': row.get('narrates') is True,
                                      'clothes': wardrobe.original_items(row.get('clothes'), row['anchor'])})
+                if row.get('independent_clone') is True:
+                    observations[-1]['independent_clone'] = True
                 if quote and any(quote in text for text in passages[row['anchor']]):
                     observations[-1]['identity_quote'] = quote
                 if versions_enabled:
@@ -1067,6 +1085,7 @@ def extract(api, payload, *, batch_number=None, batch_total=None, settings=None,
         if versions_enabled and 'form_designs' in value and payload.get('analysis_version') == ANALYSIS_VERSION:
             local = {row['name'] for row in observations if row['identity_kind'] != 'named'}
             result['interval_analysis'] = True
+            result['tree_analysis'] = True
             result['form_ranges'] = [
                 {**row, 'named': row['name'] not in local
                  and name_key(row['name']) not in PRONOUNS}
@@ -1344,11 +1363,15 @@ def cards_for(api, entries, settings, *, batch_number=None, batch_total=None, su
     observed = {key: entry['observed_versions'] for key, entry in entries.items()
                 if settings.get('allow_appearance_versions') and entry.get('observed_versions')}
 
+    trees = {key for key in observed if tree_cards.templates(entries[key])}
     def validate(value):
         if set(value['cards']) != set(entries):
             raise ValueError('Return exactly one card for each requested character ID')
         cards = {}
         for key, row in value['cards'].items():
+            if key in trees:
+                cards[key] = tree_cards.build(key, entries[key], row, generated_appearance)
+                continue
             entry = {field: value for field, value in entries[key].items()
                      if field not in ('observed_versions', 'earlier_scene')}
             appearance = generated_appearance(row)
@@ -1407,7 +1430,7 @@ def cards_for(api, entries, settings, *, batch_number=None, batch_total=None, su
         'single-version card when there is no supported representative form. Do not write a transformation or before/after '
         'description as a fixed appearance. '
     )
-    if observed:
+    if observed.keys() - trees:
         version_instructions += (
             ' Only for characters with observed_versions, give the default appearance a concise descriptive '
             'default_appearance_name in the novel’s language. The regular card fields depict that one default form. '
@@ -1513,8 +1536,9 @@ def cards_for(api, entries, settings, *, batch_number=None, batch_total=None, su
         '      "inferred": true\n'
         '    }\n'
         '  }\n'
-        '}\n' + version_instructions,
-        {'characters': {key: {field: value for field, value in entry.items()
+        '}\n' + version_instructions + (tree_cards.RULES if trees else ''),
+        {'characters': {key: tree_cards.request(entry) if key in trees else
+                        {field: value for field, value in entry.items()
                               if field != 'original_clothes' and (field != 'observed_versions' or key in observed)}
                         for key, entry in entries.items()},
          'guide': settings['guide'] or DEFAULT_GUIDE, 'preferences': settings['preferences']},
@@ -1787,6 +1811,7 @@ def apply_form_designs(card, designs):
 
 def resolve_body_references(cards, keys):
     """Pin each borrowed body to its source version once, after all card batches exist."""
+    tree_cards.pin_bodies(cards, keys)
     for key in keys:
         card = cards[key]
         for version, reference in card.get('body_references', {}).items():
@@ -2265,8 +2290,9 @@ def choose_prompts(api, scenes, book, cards, settings):
             if label:
                 entry['appearance_version'] = label
                 group_id = form_group_id(card, version)
-                if group_id is not None:
-                    entry['appearance_group'] = card['form_groups'][group_id]['name']
+                if card.get('form_tree'):
+                    entry['form_id'] = next((fid for fid, node in card['form_tree']['forms'].items()
+                                             if node['ref'] == version), card['form_tree']['default_form_id'])
             if profile['form_kind'] != 'unknown':
                 entry['form_kind'] = profile['form_kind']
             if policy != 'auto':

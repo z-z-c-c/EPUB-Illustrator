@@ -30,6 +30,7 @@ import form_inheritance
 import form_timeline
 import identities
 import novel_analysis
+import analysis_tree
 import planner
 import txt_book
 import scoring_client
@@ -475,7 +476,7 @@ def boundary_forms(result, positions):
         for design in result.get('form_designs', ()):
             current = forms.get(identities.name_key(design['name']))
             if current and current['name'] == design['form']:
-                current.update(group=design['group'], label=design.get('label', design['form']))
+                current.update(id=design.get('id'), label=design.get('label', design['form']))
     return (anchor, offset + length), forms
 
 
@@ -544,6 +545,11 @@ def extract_book(folder, state, book, api, stop, *, supplement=None, known_obser
     def record_profiles(result):
         if supplement is None:
             novel_analysis.upgrade_saved_designs(result)
+        if result.get('tree_analysis'):
+            first_span = result['analysis_scope']['spans'][0]
+            for span in result['form_ranges']:
+                span.setdefault('interval_id', novel_analysis.stable_id(
+                    'R', attempt, first_span, span['name'], span['from'], span.get('from_offset', 0)))
         identities.add_profiles(profiles, result, positions)
         boundary = boundary_forms(result, positions)
         if boundary is None:
@@ -557,12 +563,15 @@ def extract_book(folder, state, book, api, stop, *, supplement=None, known_obser
             # advances to this boundary without acquiring a new scene or citation.
             starts = form_handoffs(result, positions)
             absent = {key: form for key, form in prior.items() if key not in starts and form.get('at_boundary')}
-            renewed = {(identities.name_key(row['name']), identities.name_key(row['form']))
+            renewed = {(identities.name_key(row['name']), identities.name_key(row['form'])): row
                        for row in result['form_ranges'] if row.get('named') and row.get('continued_from_prior')}
             pending = [row for row in result['form_ranges'] if row.get('named') and row.get('continues')]
             for row in open_batches.pop(previous, ()):
                 key = identities.name_key(row['name'])
-                if (key, identities.name_key(row['form'])) in renewed:
+                continuation = renewed.get((key, identities.name_key(row['form'])))
+                if continuation is not None:
+                    if row.get('interval_id'):
+                        continuation['interval_id'] = row['interval_id']
                     continue
                 # Preserve the original interval for scene binding and checkpoint replay.
                 row.setdefault('local_through', row['through'])
@@ -663,21 +672,21 @@ def extract_book(folder, state, book, api, stop, *, supplement=None, known_obser
                 saved = pending.get('selection') if pending.get('key') == request_key else None
                 result = planner.extract(api, request, batch_number=index, batch_total=len(batches),
                                          settings=settings, saved=saved, save=save_selection, progress=phase_progress,
-                                         design_catalog=catalog, local_prior=prior,
+                                         design_catalog=catalog, local_prior=prior, history=results.values(),
                                          earlier_passages=lambda labels: earlier_passages(labels, anchor))
             if key not in results:
                 if 'analysis_scope' not in result:
                     cached[key] = {**result, 'analysis_scope': analysis_scope(payload, attempt)}
-                # Apply labels only after turn 2 succeeds. The immutable form reference keeps
-                # scene bindings, parent links and time ranges valid across a rename.
-                for change in result.get('form_updates', ()):
-                    owner, ref = identities.name_key(change['name']), identities.name_key(change['form'])
-                    fields = {k: v for k, v in change.items() if k not in ('name', 'form')}
-                    profiles[owner]['form_designs'][ref].update(fields)
-                    for earlier in results.values():
-                        for design in earlier.get('form_designs', ()):
-                            if identities.name_key(design['name']) == owner and identities.name_key(design['form']) == ref:
-                                design.update(fields)
+                changes = result.get('form_updates', ())
+                analysis_tree.apply_history(changes, results.values(), profiles)
+                for change in changes:
+                    if 'form' not in change:
+                        continue
+                    owner = identities.name_key(change['name'])
+                    for boundary, _ in boundaries.values():
+                        active = boundary.get(owner)
+                        if active and active['name'] in [change['form'], *change.get('merged_refs', [])]:
+                            active.update(name=change['form'], id=change['id'], label=change['label'])
                 results[key] = cached[key]
                 record_profiles(results[key])
                 # Commit the new batch and its predecessor's end markers together.
@@ -704,6 +713,16 @@ def analyze_book(folder, state, book, api, stop):
     if settings.get('allow_appearance_versions'):
         planner.resolve_body_references(state['cards'], state['cards'])
         finalize_scene_forms(state['scenes'], state['cards'])
+        for key, card in state['cards'].items():
+            if card.get('form_tree') and 'initial_form_tree' not in card:
+                card['initial_form_tree'] = copy.deepcopy(card['form_tree'])
+                tree = card['form_tree']
+                ids = {node['ref']: fid for fid, node in tree['forms'].items()}
+                ids[''] = tree['default_form_id']
+                card['initial_form_bindings'] = {
+                    s['id']: {slot: ids[planner.scene_version_id(s, slot, key, card)]
+                              for slot, owner in wardrobe.cast_slots(s, state['cards']).items() if owner == key}
+                    for s in state['scenes'] if key in s['cast']}
         save(folder, state)
 
 
@@ -834,6 +853,7 @@ def supplement_scenes(folder, state, book, api, stop):
                         parents[parent] = planner.editable_card(planner.card_for_version(card, source))
             default_group = card.get('form_groups', {}).get(planner.form_group_id(card, ''), {})
             evidence[key] = {**entry, 'observed_versions': novel,
+                             **({'_existing_card': card} if card.get('form_tree') else {}),
                              'existing_appearance': {'default_name': card.get('default_appearance_name'),
                                                      'default': planner.editable_card(planner.card_for_version(card, '')),
                                                      'parents': parents, 'default_group': default_group.get('name', ''),
@@ -845,6 +865,8 @@ def supplement_scenes(folder, state, book, api, stop):
     for key in cards.keys() & state['cards'].keys():
         existing = copy.deepcopy(state['cards'][key])
         generated = cards[key]
+        if generated.get('form_tree') and existing.get('form_tree'):
+            continue
         known = planner.appearance_version_names(existing)
         variants = existing.setdefault('appearance_versions', {})
         remap = {'': ''}
@@ -872,6 +894,8 @@ def supplement_scenes(folder, state, book, api, stop):
     if settings.get('allow_appearance_versions'):
         planner.resolve_body_references(state['cards'], cards)
         finalize_scene_forms(new_scenes, state['cards'])
+    for entry in evidence.values():
+        entry.pop('_existing_card', None)
     state.setdefault('evidence', {}).update(evidence)
     state['supplement_result'] = {'added': sum(added.values()), 'skipped': skipped}
 

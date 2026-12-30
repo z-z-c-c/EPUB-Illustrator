@@ -518,14 +518,18 @@ def original_items(rows, anchor):
     if not isinstance(rows, list):
         return []
     items = []
-    for row in rows[:12]:
+    for row in rows:
         if not isinstance(row, dict):
             continue
         group, prompt = row.get('group'), row.get('prompt')
         if not isinstance(group, str) or not isinstance(prompt, str) or not prompt.strip():
             continue
-        item = {'id': uuid.uuid4().hex, 'prompt': prompt.strip()[:160].rstrip(),
+        item = {'id': uuid.uuid4().hex, 'prompt': prompt.strip(),
                 'source': 'original', 'anchor': anchor}
+        if isinstance(row.get('form_id'), str) and row['form_id']:
+            item.update(form_id=row['form_id'], original_id=item['id'])
+            if row.get('form_ref'):
+                item['form_ref'] = row['form_ref']
         if group == 'custom':
             label = row.get('group_label')
             if not isinstance(label, str) or not label.strip():
