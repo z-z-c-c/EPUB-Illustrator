@@ -309,6 +309,12 @@ summary { cursor: pointer; font-weight: 650; }
 .tree-content .form-group-identity { display: grid; grid-template-columns: 1fr 1fr 2fr; gap: 10px; }
 .tree-content .form-group-identity > * { min-width: 0; }
 .tree-property { display: grid; grid-template-columns: 2.5em minmax(110px, 1fr) auto minmax(105px, 21%); gap: 9px; align-items: center; }
+.tree-property[data-section="fields"] + .tree-property:not([data-section="fields"]),
+.tree-property[data-section="shared_traits"] + .tree-property[data-section="private_traits"] {
+  border-top: 1px solid var(--border);
+  padding-top: 12px;
+  margin-top: 2px;
+}
 #card-review .tree-property textarea { margin: 0; padding: 7px 9px; resize: vertical; line-height: 1.5; min-height: 38px; field-sizing: content; }
 .tree-property textarea:disabled { background: #f2f1ec; }
 .tree-field-label { color: var(--muted); font-size: 14px; }

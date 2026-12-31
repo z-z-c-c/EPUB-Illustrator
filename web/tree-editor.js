@@ -324,8 +324,10 @@ function drawTreeCardEditor(key, card, allowRedraw) {
     const local = source === fid;
     const value = privateOnly ? entry.text : entry?.value || '';
     const row = element('div', undefined, 'tree-property');
+    row.dataset.section = section;
     const input = element('textarea');
     const base = !privateOnly && node.parent_id && forms()[node.parent_id].resolved[section][trait];
+    const ownShared = section === 'shared_traits' && local && !base;
     const na = entry?.mode === 'na';
     let original = base?.value || '';
     for (let p = node.parent_id; na && p && !original; p = forms()[p].parent_id) {
@@ -341,14 +343,18 @@ function drawTreeCardEditor(key, card, allowRedraw) {
       if (next === lastValue) return;
       if (!next) {
         input.value = lastValue;
-        notice('清空特征请使用删除、继承或不适用。', true);
+        notice(ownShared || privateOnly ? '移除此特征请使用删除。' : '清空特征请使用继承或不适用。', true);
         return;
       }
       lastValue = next;
       run({...edit, mode: source ? 'source' : 'set', value: next}, fid, !!source);
     };
     const tools = element('div', undefined, 'tree-property-tools');
-    if (!privateOnly) {
+    if (ownShared && na) {
+      // Older cards may still have a local trait marked as inapplicable.
+      tools.append(wardrobeButton('重新定义', () =>
+        treeInput('重新定义共享特征', '', next => run({...edit, mode: 'set', value: next}))));
+    } else if (!privateOnly && !ownShared) {
       const mode = element('select');
       mode.setAttribute('aria-label', label + '状态');
       if (node.parent_id && (section === 'fields' || base)) {
