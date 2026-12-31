@@ -296,7 +296,7 @@ summary { cursor: pointer; font-weight: 650; }
 .tree-identity { display: grid; grid-template-columns: 1fr minmax(160px, 34%); gap: 16px; align-items: center; }
 .tree-tools { padding-top: 12px; border-top: 1px solid var(--border); }
 .tree-tools strong, .tree-head h3 { margin-right: auto; }
-.tree-tools .hint { flex-basis: 100%; }
+.tree-tools .hint { margin-left: auto; text-align: right; }
 .tree-area { display: grid; grid-template-columns: minmax(185px, 23%) minmax(0, 1fr); gap: 20px; }
 .tree-list { background: #f3f4ec; align-self: start; padding: 6px; border-radius: 10px; max-height: 70vh; overflow: auto; }
 .tree-list .tree-node { display: flex; align-items: center; width: 100%; gap: 7px; background: transparent; border: 1px solid transparent; color: var(--ink); text-align: left; padding: 9px 6px 9px calc(7px + 12px * var(--depth)); }
