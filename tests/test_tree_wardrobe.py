@@ -122,6 +122,28 @@ class TreeWardrobeIntegrationTests(TestCase):
         self.edit('collect')
         self.assertEqual(len(self.closet()['items']), 4)
 
+    def test_collect_only_into_enabled_owners(self):
+        forms = self.data['forms']
+        forms['F1']['wardrobe']['enabled_here'] = False
+        forms['F1']['wardrobe']['items'][0]['prompt'] = '蓝衬衫'
+        for fid in ('F2', 'F3'):
+            forms[fid]['original_clothes'] = [dict(piece('top', fid), original_id=uuid4().hex, anchor='c1p1')]
+        self.tree = FormTree(self.data)
+        before = self.tree
+        self.edit('collect')
+        self.assertIs(self.tree, before)
+
+        self.edit('closet_setting', 'F2', field='enabled_here', value=True)
+        root = self.tree.dump()['forms']['F1']
+        self.edit('collect', 'F1')
+        updated = self.tree.dump()['forms']
+        self.assertEqual(updated['F1'], root)
+        for fid in ('F2', 'F3'):
+            self.assertEqual(updated[fid]['wardrobe']['items'][-1]['prompt'], fid)
+        self.edit('closet_setting', 'F1', field='enabled_here', value=True)
+        self.edit('collect')
+        self.assertEqual(self.closet('F1')['items'][0]['prompt'], '白衬衫')
+
     def test_w07_deleted_leaf_original_stays_out(self):
         self.data['forms']['F3']['original_clothes'] = [dict(piece('top', '外套'),
                                                             original_id=uuid4().hex, anchor='c1p3')]

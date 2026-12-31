@@ -195,7 +195,7 @@ function drawTreeCardEditor(key, card, allowRedraw) {
   async function closetUpdate(op) {
     const plan = await request({...op, preview: true});
     if (!plan.changed) {
-      if (op.action === 'collect') notice('现有形态的原作服装均已整理。');
+      if (op.action === 'collect') notice('已开启衣柜的形态均已整理。');
       if (op.action === 'copy_closet') notice('目标衣柜已有这些服装。');
       return;
     }
@@ -205,7 +205,7 @@ function drawTreeCardEditor(key, card, allowRedraw) {
     if (plan.invalid.length) messages.push('保存后需要重新选衣　' + plan.invalid.join('、'));
     if (op.action === 'delete_resource') messages.unshift('从来源删除此项，同时移除依赖它的套装和引用。');
     if (op.action === 'copy_closet') messages.unshift('将可用衣物和套装复制到「' + forms()[op.id].name + '」，保留原有内容。');
-    if (op.action === 'collect') messages.unshift('将整张卡的原作服装恢复到所属形态，保留其他自建衣物。');
+    if (op.action === 'collect') messages.unshift('仅为主动开启或继承开启衣柜的形态恢复各自的原作服装，保留自建衣物。');
     if ((plan.invalid.length || plan.outfits.length || ['delete_resource', 'copy_closet', 'collect'].includes(op.action))
         && !window.confirm(messages.join('\n') + '\n继续操作？')) return false;
     view = await request(op);
@@ -543,9 +543,11 @@ function treeClosetControls(forms, fid, go, change) {
   const commands = line();
   const originalCount = Object.values(forms).reduce((n, form) => n + (form.original_clothes?.length || 0), 0);
   const collect = wardrobeButton('整理原作服装', () => change({action: 'collect'}));
-  collect.disabled = !originalCount;
-  collect.title = '恢复所有现存形态的原作衣物';
-  commands.append(collect, element('span', '全角色 ' + originalCount + ' 条原作记录', 'hint'));
+  const eligibleCount = Object.values(forms).filter(form => form.effective_wardrobe.enabled)
+    .reduce((n, form) => n + (form.original_clothes?.length || 0), 0);
+  collect.disabled = !eligibleCount;
+  collect.title = '仅整理本角色已开启衣柜的形态（含继承开启）';
+  commands.append(collect, element('span', `全角色共 ${originalCount} 条原作记录，可整理 ${eligibleCount} 条（含继承开启）`, 'hint'));
   const others = Object.keys(forms).filter(id => id !== fid);
   if (others.length) {
     const target = element('select');

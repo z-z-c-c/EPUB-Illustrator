@@ -393,8 +393,10 @@ def restore_originals(forms):
     order = sorted((k for k in forms if forms[k].get('original_clothes')),
                    key=lambda k: len(path_to_root(forms, k)))
     for fid in order:
-        local = forms[fid].setdefault('wardrobe', {})
         path = path_to_root(forms, fid)
+        if not any(forms[key].get('wardrobe', {}).get('enabled_here') for key in path):
+            continue
+        local = forms[fid].setdefault('wardrobe', {})
         groups = {g['id']: g for g in wardrobe.DEFAULT_GROUPS}
         for owner in reversed(path):
             groups.update({g['id']: g for g in forms[owner].get('wardrobe', {}).get('groups', [])})
