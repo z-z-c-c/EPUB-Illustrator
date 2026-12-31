@@ -392,7 +392,8 @@ function drawTreeCardEditor(key, card, allowRedraw) {
       const button = wardrobeButton('', () => go(id));
       button.className = 'tree-node';
       button.style.setProperty('--depth', Math.min(7, depth));
-      button.style.setProperty('--node-color', group ? 'var(--green)' : `hsl(${formHue(id)} 45% 38%)`);
+      const hue = group ? (162 + depth * 137) % 360 : formHue(id);
+      button.style.setProperty('--node-color', `hsl(${hue} 45% 38%)`);
       button.title = formPath(forms(), id);
       if (!group && selected === id) button.setAttribute('aria-current', 'true');
       button.append(element('span', label), element('small', group ? '' : node.scene_count + ' 幕'));
