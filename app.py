@@ -29,6 +29,7 @@ import epub
 import form_inheritance
 import form_wardrobe
 import form_timeline
+import project_upgrade
 import tree_cards
 import tree_editor
 import tree_scenes
@@ -133,7 +134,18 @@ def save(folder, state):
 
 
 def read(folder, filename='project.json'):
-    return json.loads((folder / filename).read_text(encoding='utf-8'))
+    path = folder / filename
+    if filename != 'project.json':
+        return json.loads(path.read_text(encoding='utf-8'))
+    with LOCK:
+        raw = path.read_bytes()
+        state = json.loads(raw)
+        if project_upgrade.required(state):
+            updated = project_upgrade.convert(state, project_settings(state['settings']))
+            project_upgrade.backup(path, raw, atomic)
+            save(folder, updated)
+            return updated
+        return state
 
 
 def update(folder, state, stage, message):
@@ -169,7 +181,8 @@ def create_project(source, settings=None, *, source_format='epub'):
             shutil.copyfile(source / 'book.json', folder / 'book.json')
             book = read(folder, 'book.json')
         (folder / 'images').mkdir()
-        state = {'id': project_id, 'chapter_count': len(book['chapters']), 'status': 'imported', 'stage': 'setup',
+        state = {'id': project_id, 'form_tree_version': project_upgrade.VERSION,
+                 'chapter_count': len(book['chapters']), 'status': 'imported', 'stage': 'setup',
                  'source_format': source_format, 'chapter_titles_detected': chapter_titles_detected,
                  'message': f'{source_format.upper()} 已导入', 'settings': {**DEFAULTS, **settings},
                  'settings_source': settings_source,
@@ -387,8 +400,9 @@ def analysis_scope(payload, attempt):
 
 def migrate_analysis_scopes(folder, state, book, cached, remaining, supplement):
     # Hash-only checkpoints can be matched using the settings that produced the requests.
+    released = state.get('migrated_from') == project_upgrade.RELEASE
     unmatched = sum('analysis_scope' not in row and bool(row.get('supplement')) == (supplement is not None)
-                    for row in cached.values())
+                    and not (released and row.get('supplement')) for row in cached.values())
     if not unmatched:
         return
     attempt = state.get('supplement_attempt') if supplement is not None else None
@@ -403,6 +417,8 @@ def migrate_analysis_scopes(folder, state, book, cached, remaining, supplement):
     layouts = ({'legacy_protocol': True}, {'previous_layout': True}, {'limit_scenes': False}, {})
     requests = chain.from_iterable(analysis_requests(book, state['settings'], previous_remaining, supplement, **layout)
                                    for layout in layouts)
+    if released and supplement is None:
+        requests = project_upgrade.release_batches(book, state['settings'], remaining)
     for payload in requests:
         row = cached.get(analysis_checkpoint_key(payload, attempt))
         if row is not None and 'analysis_scope' not in row:
@@ -410,6 +426,12 @@ def migrate_analysis_scopes(folder, state, book, cached, remaining, supplement):
             if any(first < offset + length and offset < last for anchor, offset, length in scope['spans']
                    for first, last in covered.get(anchor, ())):
                 continue
+            if released:
+                # Old fragments shared a quota. Reconcile their results together after loading.
+                anchors = {pid for pid, _, _ in scope['spans']}
+                if any(s['anchor'] not in anchors for s in row['scenes']):
+                    raise ValueError('旧分析缓存中的场景不属于对应批次，已保留原文件。')
+                scope.update(targets={}, released=True)
             row['analysis_scope'] = scope
             for anchor, offset, length in scope['spans']:
                 covered[anchor].append((offset, offset + length))
@@ -417,8 +439,13 @@ def migrate_analysis_scopes(folder, state, book, cached, remaining, supplement):
             unmatched -= 1
             if not unmatched:
                 break
+    if unmatched and released:
+        raise ValueError('无法核对旧分析缓存的分批范围，已保留原文件。请检查小说和原分析设置。')
     if changed:
-        atomic(folder / 'analysis-batches.json', json.dumps(cached, ensure_ascii=False).encode('utf-8'))
+        path = folder / 'analysis-batches.json'
+        if released:
+            project_upgrade.backup(path, path.read_bytes(), atomic)
+        atomic(path, json.dumps(cached, ensure_ascii=False).encode('utf-8'))
 
 
 def remaining_analysis(book, remaining, used_spans):
@@ -538,6 +565,20 @@ def extract_book(folder, state, book, api, stop, *, supplement=None, known_obser
         allocated.update({int(group): target for group, target in scope['targets'].items()})
         for anchor, offset, length in scope['spans']:
             covered[anchor].append((offset, offset + length))
+    if supplement is None and state.get('migrated_from') == project_upgrade.RELEASE:
+        # The released automatic second pass selected additional anchors on already read text.
+        # Include its results once, without charging their passages to a later manual attempt.
+        for key, row in cached.items():
+            if row.get('supplement') and 'analysis_scope' not in row:
+                results[key] = row
+        for key, row in results.items():
+            if key not in completed or row['analysis_scope'].get('released'):
+                results[key] = dict(row, released_single=True)
+        # Chapter chunks, hash checkpoints and automatic supplements shared each quota.
+        old = {key: row for key, row in results.items() if row.get('released_single')}
+        if old:
+            for first, _, _, skipped, used, _ in planner.scene_quotas(book, old, settings):
+                allocated[first + 1] += len(used) + skipped
     if covered:
         remaining = remaining_analysis(book, remaining, covered)
     paragraphs = [(p['id'], len(p['text'])) for ch in book['chapters'] for p in ch['paragraphs']]
@@ -697,7 +738,12 @@ def extract_book(folder, state, book, api, stop, *, supplement=None, known_obser
                 atomic(results_file, json.dumps(cached, ensure_ascii=False).encode('utf-8'))
                 pending_file.unlink(missing_ok=True)
 
-    batches = analysis_requests(book, settings, remaining, supplement, allocated=allocated, covered_anchors=covered)
+    excluded = covered
+    if any(row.get('released_single') for row in results.values()):
+        excluded = {scene['anchor'] for row in results.values() for scene in row['scenes']}
+        excluded.update(pid for row in completed.values() if not row['analysis_scope'].get('released')
+                        for pid, _, _ in row['analysis_scope']['spans'])
+    batches = analysis_requests(book, settings, remaining, supplement, allocated=allocated, covered_anchors=excluded)
     extract_batches(batches, '正在分析' if supplement is None else '正在补提取场景')
     return results
 
@@ -778,6 +824,13 @@ def collect_character_cards(folder, state, api, stop, evidence, *, supplement=Fa
 
     def generate(offset):
         entries = {key: evidence[key] for key in pending[offset:offset + batch_size]}
+        if state.get('form_tree_version') and settings.get('allow_appearance_versions'):
+            # An interrupted single-card analysis has evidence but no templates.
+            for key, entry in entries.items():
+                if not entry.get('observed_versions'):
+                    default = dict(design=dict(id='F1', label='普通形态', provisional=True),
+                                   evidence=entry.get('evidence', []))
+                    entries[key] = dict(entry, observed_versions={'普通形态': default})
         return planner.cards_for(api, entries, settings, batch_number=offset // batch_size + 1,
                                  batch_total=batch_total, supplement=supplement)
 
@@ -2229,6 +2282,7 @@ def run(folder, key, stop):
             candidates = [item for item in scene['candidates'] if current_candidate(scene, item)]
             if (scene['active'] and not scene['skipped'] and 'people' not in scene and scene['cast']
                     and not scene.get('manual_prompt') and (rerender_ids is None or scene['id'] in rerender_ids)
+                    and not (state.get('migrated_from') and scene.get('positive'))
                     and candidates and all(item['status'] == 'waiting' for item in candidates)):
                 schedule_scene_redraw(state, scene, pending_count=len(candidates))
         redraws = prepare_card_redraws(folder, state, comfy, stop)
@@ -2419,6 +2473,14 @@ def change_running_concurrency(folder, state, body):
         if phase == 'prompting' and job.scene_limit is not None:
             job.scene_limit.reconfigure(changes)
         return changes
+
+
+def project_listing(path):
+    # Listing must never migrate a project or let a damaged file hide other projects.
+    try:
+        return summary(json.loads(path.read_bytes()))
+    except (ValueError, KeyError, TypeError, AttributeError, OSError):
+        return dict(id=path.parent.name, project_name='无法读取项目文件', status='error')
 
 
 def summary(state):
@@ -2705,7 +2767,10 @@ class Handler(BaseHTTPRequestHandler):
                 self.server.active -= 1
 
     def do_GET(self):
-        self.dispatch(self.get_request)
+        try:
+            self.dispatch(self.get_request)
+        except (ValueError, KeyError, TypeError, AttributeError, OSError) as error:
+            self.json_reply({'error': f'无法读取项目。{error}'}, 400)
 
     def do_POST(self):
         self.dispatch(self.post_request)
@@ -2767,7 +2832,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.file_reply(STATIC / ('index.html' if path == '/' else path[1:]))
         if path == '/api/projects':
             with LOCK:
-                return self.json_reply([summary(json.loads(file.read_text(encoding='utf-8')))
+                return self.json_reply([project_listing(file)
                                         for file in sorted(DATA.glob('*/project.json'), reverse=True)
                                         if re.fullmatch(r'[a-f0-9]{32}', file.parent.name)])
         match = re.fullmatch(r'/api/projects/([a-f0-9]{32})(?:/(.*))?', path)
@@ -2778,7 +2843,7 @@ class Handler(BaseHTTPRequestHandler):
         with LOCK:
             if not (folder / 'project.json').is_file():
                 return self.json_reply({'error': '项目不存在。'}, 404)
-            state = read(folder)
+            state = read(folder) if tail is None else json.loads((folder / 'project.json').read_bytes())
             if tail is None:
                 query = parse_qs(url.query, keep_blank_values=True)
                 try:

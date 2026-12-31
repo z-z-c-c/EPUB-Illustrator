@@ -401,6 +401,7 @@ def resolve(book, scenes, results, api, *, allow_appearance_versions=True, known
     form_ranges = defaultdict(list)
     events, batch_ids = [], {}
     interval_anchors = set()
+    released_anchors = set()
     seen_anchors = set()
     for batch, result in results.items() if allow_appearance_versions else ():
         for event in result.get('form_events', ()):
@@ -411,7 +412,9 @@ def resolve(book, scenes, results, api, *, allow_appearance_versions=True, known
         anchors = [scene['anchor'] for scene in result.get('scenes', ()) if scene['anchor'] not in seen_anchors]
         batch_ids.update(dict.fromkeys(anchors, batch))
         seen_anchors.update(anchors)
-        if result.get('interval_analysis'):
+        if result.get('released_single'):
+            released_anchors.update(anchors)
+        elif result.get('interval_analysis'):
             interval_anchors.update(anchors)
         for row in result.get('form_ranges', ()):
             first, last = row['from'], row.get('local_through', row['through'])
@@ -582,7 +585,7 @@ def resolve(book, scenes, results, api, *, allow_appearance_versions=True, known
             bind_interval_forms(book, api, current, final, positions, scene_ranges,
                                 progress=form_progress, **scheduling)
         # Only replay events for illustrations from a pre-interval checkpoint.
-        legacy = [s for s in scenes if s['anchor'] not in interval_anchors]
+        legacy = [s for s in scenes if s['anchor'] not in interval_anchors and s['anchor'] not in released_anchors]
         if legacy:
             cases = form_timeline.transition_cases(legacy, events, positions)
             if cases:

@@ -791,6 +791,34 @@ class TwoTurnAnalysis(unittest.TestCase):
         self.assertEqual(writer.frame['visual_context'], dict(location=location, time=None, lighting=None))
         self.assertIn('来到海边', writer.frame['passages']['c1p1'])
 
+    def test_active_request_chain_uses_only_tree_protocol(self):
+        self.book['chapters'][0]['paragraphs'][0]['text'] = '阿青和小林来到海边'
+        self.plan['observations'].append(dict(id='C2', name='小林', anchor='c1p1'))
+        self.plan['forms'].append(dict(form('F1', '本体', '小林', 'c1p1'), character_id='C2'))
+        scene = self.final['scenes'][0]
+        scene['cast'].append('C2')
+        scene['cast_versions']['C2'] = 'F1'
+        invalid = copy.deepcopy(self.plan)
+        del invalid['observations'][0]['name']
+        cards = {'阿青': dict(forms={fid: profile([fid]) for fid in ('F1', 'F2', 'F3')}),
+                 '小林': dict(forms={'F1': profile(['scar'])})}
+        state = dict(settings=self.settings, cards={}, scenes=[], form_tree_version=1)
+        replies = [invalid, self.plan, self.final, dict(merges=[]), dict(cards=cards)]
+        with patch('providers.request', side_effect=list(map(completion, replies))) as request:
+            app.analyze_book(self.folder, state, self.book, self.api, None)
+        self.assertEqual(request.call_count, 5)
+        with patch.object(self.api, 'ask_scene_prompts', return_value={}) as prompts:
+            planner.choose_prompts(self.api, state['scenes'], self.book, state['cards'], self.settings)
+        content = '\n'.join(message['content'] for call in request.call_args_list
+                            for message in call.args[1]['messages'])
+        content += json.dumps(prompts.call_args.args[:2], ensure_ascii=False)
+        for word in ('NEVER by chronology', 'independent clones', 'Resolve duplicate cast identities',
+                     'form_templates', 'fixed_appearance'):
+            self.assertTrue(word in content, word)
+        for old in ('form_events', 'set_base', 'appearance_groups', 'form_groups', 'group_provisional',
+                    'temporary_forms', 'clone beside original', 'default_appearance_sources'):
+            self.assertFalse(old in content, old)
+
     def test_swap_uses_original_body_and_preserves_each_identity(self):
         self.book['chapters'][0]['paragraphs'] = [dict(id='c1p1', text='阿青和小林相遇'),
                                                   dict(id='c1p2', text='阿青和小林互换身体')]
@@ -821,10 +849,35 @@ class TwoTurnAnalysis(unittest.TestCase):
         self.assertIn('freckles', appearance('小林'))
         self.assertNotIn('wrong', appearance('小林'))
         donor = state['cards']['小林']
+        check = copy.deepcopy(state['cards'])
+        check['小林']['form_tree']['forms']['F1']['wardrobe'] = dict(
+            enabled_here=True, items=[dict(id='donor', source='user', group='top', prompt='coat')])
+        del check['阿青']['form_tree']['forms']['F2']['body_pinned']
+        app.tree_cards.pin_bodies(check, ['阿青'])
+        self.assertFalse(check['阿青']['form_tree']['forms']['F2'].get('wardrobe', {}).get('items'))
         donor['form_groups'][planner.form_group_id(donor, '')]['shared']['traits'][0]['text'] = 'later mark'
         planner.resolve_body_references(state['cards'], state['cards'])
         self.assertIn('scar', appearance('阿青'))
         self.assertNotIn('later mark', appearance('阿青'))
+        state['id'] = 'swap'
+        def edit(key, action, fid, **params):
+            view = app.tree_editor.describe(state, key)
+            result = app.tree_editor.request(state, dict(character=key, stamp=view['stamp'], draft=None,
+                                                         op=dict(action=action, id=fid, **params)))
+            app.tree_editor.commit(state, key, {k: result[k] for k in ('stamp', 'draft')})
+            return result['focus']
+
+        before = appearance('阿青')
+        edit('小林', 'rename', 'F1', name='原身')
+        edit('小林', 'trait', 'F1', value='later mark')
+        edit('小林', 'delete', 'F1', assignments=[])
+        self.assertNotIn('F1', state['cards']['小林']['form_tree']['forms'])
+        self.assertEqual(appearance('阿青'), before)
+        child = edit('阿青', 'add', 'F2', name='新形态')
+        card = state['cards']['阿青']
+        self.assertIn('scar', planner.card_appearance(planner.card_for_version(card, child)))
+        with self.assertRaises(ValueError):
+            edit('阿青', 'add', 'F1', name='手动借身', body_reference={'character_id': '小林'})
 
     def test_offscreen_body_source_does_not_start_a_timeline(self):
         self.book['chapters'][0]['paragraphs'][1]['text'] = '阿青借用了小林的身体'
@@ -1339,15 +1392,17 @@ class TwoTurnAnalysis(unittest.TestCase):
             proof = dict(anchor='c2p1', quote='龙形原是一体')
             oid = prior['original_clothes'][0]['original_id']
             edit = dict(character_id=owner,
-                        new_forms=[dict(id='F4', name='初变', parent_id='F1', **proof)],
-                        reparent=[dict(id='F2', parent_id='F4', **proof)],
+                        new_forms=[dict(id='F4', name='初变', parent_id='F1', **proof),
+                                   dict(id='F5', name='祖形', parent_id=None, **proof)],
+                        reparent=[dict(id='F2', parent_id='F4', **proof),
+                                  dict(id='F1', parent_id='F5', **proof)],
                         merge_forms=[dict(source_id='F3', target_id='F2', **proof)],
                         move_originals=[dict(original_id=oid, form_id='F2', **proof)])
             span = {'character_id': owner, 'form_id': 'F2', 'from': 'BATCH_START', 'through': 'BATCH_END'}
             return completion(dict(scene_candidates=[dict(anchor='c2p1')], updates=[edit], ranges=[span]))
 
         final = dict(scenes=[dict(anchor='c2p1', summary='身份揭露', cast=[owner], cast_versions={owner: 'F2'})])
-        cards = {'阿青': {'forms': {fid: profile([fid]) for fid in ('F1', 'F2', 'F4')}}}
+        cards = {'阿青': {'forms': {fid: profile([fid]) for fid in ('F1', 'F2', 'F4', 'F5')}}}
         replies = iter([completion(self.plan), completion(self.final), update, completion(final),
                         completion(dict(cards=cards))])
         def respond(*args, **kwargs):
@@ -1360,6 +1415,8 @@ class TwoTurnAnalysis(unittest.TestCase):
         self.assertEqual(card['form_tree'], card['initial_form_tree'])
         nodes = card['form_tree']['forms']
         self.assertEqual(nodes['F2']['parent_id'], 'F4')
+        self.assertEqual(nodes['F1']['parent_id'], 'F5')
+        self.assertEqual(card['form_tree']['default_form_id'], 'F5')
         self.assertNotIn('F3', nodes)
         self.assertEqual(nodes['F2']['original_clothes'][0]['prompt'], 'shirt')
         self.assertEqual(len(nodes['F2']['intervals']), 4)
@@ -1378,7 +1435,9 @@ class TwoTurnAnalysis(unittest.TestCase):
         designs = [{k: v for k, v in row.items() if k not in ('name', 'anchor')} for row in self.result['form_designs']]
         self.batch['prior_characters'] = [dict(id='P', name='阿青', identity_kind='named', form_designs=designs)]
         proof = dict(anchor='c1p3', quote='左眼变蓝')
-        for op in (dict(reparent=[dict(id='F1', parent_id='F3', **proof)]),
+        for op in (dict(delete_forms=['F1']),
+                   dict(merge_forms=[dict(source_id='F3', target_id='F2')]),
+                   dict(reparent=[dict(id='F1', parent_id='F3', **proof)]),
                    dict(merge_forms=[dict(source_id='F3', target_id='F2', **proof)])):
             bad = dict(scene_candidates=[dict(anchor='c1p3')], updates=[dict(character_id='P', **op)])
             with patch('providers.request', return_value=completion(bad)), self.assertRaises(providers.ProviderError):

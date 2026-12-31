@@ -215,21 +215,6 @@ def legacy_extraction_instructions(payload):
               + SCENE_EXAMPLE.replace('"time_block":"t1"', '"kind":"conversation","time_block":"t1"'))
     rules = (SCENE_OPENING + CAST_GUIDANCE + IDENTITY_RULES + fields + OBSERVATION_EXAMPLE
              + CLOTHING_RULES + QUOTA_RULES + EXTRACTION_ADDENDUM)
-    if payload.get('scene_request', {}).get('appearance_versions'):
-        rules += (
-            ' Use stable native form names. Per observation give "appearance_version":{"name":"form",'
-            '"quote":"exact excerpt"} even for a sole form. Include the original body before swaps/injury. '
-            'Scene "cast_versions":{"cast":"visible form"} omits unknowns. Only for distinct bodies together '
-            '(clone beside original), list cast once with "simultaneous_forms":{"cast":[{"name":"clone",'
-            '"anchor":"id","quote":"exact"},{"name":"original","anchor":"id","quote":"exact"}]}. '
-            'Carry prior_form. Across ALL text report ordered "form_events":[{"name":"cast","anchor":"id",'
-            '"action":"set_base","form":"form","quote":"exact excerpt"}]. Cite FIRST changes and recoveries, '
-            'even unillustrated. Track stages (partial/full scales, new marks, eye changes, lost wings), not clothes. '
-            'set_base: ordinary, growth, rebirth or permanent change. enter: temporary layer (add duration_hint). '
-            'replace: switch active layer only. exit: remove it. reset: restore base. confirm: current or restored. '
-            'scene_only: vision. flashback then resume per character. Recheck after jumps or battle. Mark implicit '
-            'returns inferred:true at first evidence, never from silence or time alone. Use check if unsure. '
-            'exit/reset/resume/check may omit form.')
     return quota_instructions(payload, rules)
 
 
@@ -354,7 +339,10 @@ def analysis_input_budget(payload, settings):
 def request_tokens(payload, ratio, instructions):
     if payload.get('analysis_version') == ANALYSIS_VERSION:
         instructions = instructions + scene_instructions(payload)
-    return (estimate_tokens(instructions + JSON_INSTRUCTION, ratio) + 32
+    # Version 3 included 576 ASCII tokens of retired event instructions. Match
+    # historical batch boundaries without retaining or sending those instructions.
+    retired = 576 if payload.get('analysis_version') == 3 and payload['scene_request'].get('appearance_versions') else 0
+    return (estimate_tokens(instructions + JSON_INSTRUCTION, ratio) + 32 + retired
             + estimate_tokens(json.dumps(payload, ensure_ascii=False), ratio))
 
 
@@ -1101,6 +1089,7 @@ def extract(api, payload, *, batch_number=None, batch_total=None, settings=None,
             ranges = validated_form_ranges(payload, value.get('form_ranges'), observations, passages)
             if ranges:
                 result['form_ranges'] = ranges
+            # Pre-tree readers infer events only when no intervals were supplied.
             if not ranges or value.get('form_events'):
                 events = validated_form_events(payload, value.get('form_events'), observations, scenes,
                                                passages, chapter_by_anchor)
@@ -1436,7 +1425,7 @@ def cards_for(api, entries, settings, *, batch_number=None, batch_total=None, su
             ' Only for characters with observed_versions, give the default appearance a concise descriptive '
             'default_appearance_name in the novel’s language. The regular card fields depict that one default form. '
             'Return default_appearance_sources with the exact observed_versions keys matching it, or [] if the '
-            'ordinary form has no key. Return appearance_versions as an array of other forms. Give each a group-local '
+            'ordinary form has no key. Return appearance_versions as an array of other forms. Give each a distinct '
             'short name such as 少年形态 or 巨龙形态, and add sources containing the exact keys for that form. '
             'Merge only true synonyms. One labelled change does not mean there is only one body. If the '
             'evidence or earlier_scene supports an earlier ordinary body, preserve it as default with [] sources '
@@ -1453,19 +1442,7 @@ def cards_for(api, entries, settings, *, batch_number=None, batch_total=None, su
             'and known version names for equivalent forms so the existing visual design can be retained. '
             'Use existing_appearance.parents as the current user-edited parent designs. Copy unchanged traits '
             'and colors exactly from these designs, including any edits to earlier descriptions. '
-            'Preserve design.label when provisional is false. Names can repeat across groups. '
-            'Never merge IDs from different groups. Use the supplied design groups. Only for forms without a design, return '
-            'appearance_groups as [{"name":"group name","forms":["exact returned form name", "another form name"]}]. '
-            'List only unassigned forms, once each. Do not group by clothing alone. The purpose of grouping '
-            'is to put forms with similar base appearances together, such as childhood forms, adult forms, or '
-            'draconic forms, so they can share a base appearance. Later, a user editing a shared trait changes it in every '
-            'form in the group that inherits that trait. Put forms with similar visible age, base silhouette and '
-            'similar anatomy together. A childlike base and its clawed-arm form can share a Child group; adult '
-            'forms with different wings, horns or eye colors can share an Adult group. Create a separate group when '
-            'the base age, anatomy or scale really differs, such as a full-sized dragon or a flock of birds. '
-            'Clothing policy is decided independently for each form. An outfit or policy difference alone does not split an appearance group. '
-            'Forms in the same group must share form_kind and subject_kind. '
-            'Honor observed_versions[source].design groups, parent forms and borrowed bodies. Preserve the original '
+            'Preserve confirmed design labels, parent references and borrowed bodies. Preserve the original '
             'body before a swap, injury or possession. Supply each complete appearance, including inherited '
             'traits. Repeat unchanged traits literally. Do not assign a child and parent to the same version. '
             'For a child explicitly list removed_traits as exact strings from its parent when lost or replaced. '
@@ -2290,7 +2267,6 @@ def choose_prompts(api, scenes, book, cards, settings):
             label = card['appearance_versions'][version]['name'] if version else card.get('default_appearance_name')
             if label:
                 entry['appearance_version'] = label
-                group_id = form_group_id(card, version)
                 if card.get('form_tree'):
                     entry['form_id'] = next((fid for fid, node in card['form_tree']['forms'].items()
                                              if node['ref'] == version), card['form_tree']['default_form_id'])

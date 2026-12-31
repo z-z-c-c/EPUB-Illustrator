@@ -48,14 +48,18 @@ def cast_slots(scene, cards=None):
         if count == 1:
             continue
         card = cards.get(key, {}) if cards is not None else {}
-        # A tree's explicit positions survive even if two are assigned the same form.
-        if not card.get('form_tree') and form_subject_kind(card, scene_version_id(scene, key, key, card)) == 'group':
+        # A count alone cannot multiply a collective. Preserve separately bound bodies
+        # when the editor assigns the same form to two independent positions.
+        collective = form_subject_kind(card, scene_version_id(scene, key, key, card)) == 'group'
+        if collective and not card.get('form_tree'):
             continue
         groups = set()
         for number in range(2, count + 1):
             slot = f'{key} @{number}'
             while slot in reserved:
                 slot += '@'
+            if collective and slot not in scene.get('cast_versions', {}) and slot not in scene.get('tree_bindings', {}):
+                continue
             reserved.add(slot)
             version = scene_version_id(scene, slot, key, card)
             if not card.get('form_tree') and form_subject_kind(card, version) == 'group':
