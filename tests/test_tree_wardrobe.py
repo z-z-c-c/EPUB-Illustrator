@@ -89,6 +89,46 @@ class TreeWardrobeIntegrationTests(TestCase):
         self.assertEqual([o['name'] for o in self.closet()['outfits']], ['便装'])
         self.assertEqual(len(self.closet('F1')['items']), 2)
 
+    def test_activation_veto_is_local_and_skips_originals(self):
+        for fid in ('F2', 'F3'):
+            self.data['forms'][fid]['original_clothes'] = [
+                dict(piece('top', fid), original_id=uuid4().hex, anchor='c1p1')]
+        self.tree = FormTree(self.data)
+        self.edit('closet_setting', field='activation', value='deny')
+        self.assertFalse(self.closet()['enabled'])
+        self.assertEqual(self.tree.wardrobe('F2')['enabled_by'], [])
+        self.assertEqual(self.tree.wardrobe('F3')['enabled_by'], ['F1'])
+        self.edit('collect')
+        self.assertEqual([i['prompt'] for i in self.closet()['items']][-1], '护肩')
+        self.assertEqual(self.closet('F3')['items'][-1]['prompt'], 'F3')
+        self.edit('closet_setting', 'F1', field='activation', value='inherit')
+        self.assertFalse(self.closet('F3')['enabled'])
+        self.edit('closet_setting', field='activation', value='on')
+        self.assertTrue(self.closet()['enabled'])
+        self.assertTrue(self.closet('F3')['enabled'])
+        self.edit('closet_setting', field='activation', value='inherit')
+        self.assertFalse(self.closet()['enabled'])
+        self.edit('closet_setting', 'F1', field='activation', value='on')
+        self.assertTrue(self.closet()['enabled'])
+
+    def test_delete_active_root_preserves_veto_and_descendant_activation(self):
+        self.edit('closet_setting', field='activation', value='deny')
+        self.tree = self.tree.preview_delete('F1').apply(self.tree)[0]
+        self.assertFalse(self.closet()['enabled'])
+        self.assertTrue(self.closet('F3')['enabled'])
+
+    def test_clear_visible_pieces_removes_dependencies_but_keeps_hidden_items(self):
+        self.deny('item', self.shirt['id'])
+        draft = self.closet()
+        draft.update(items=[], outfits=[])
+        self.edit('wardrobe', value=draft)
+        self.assertEqual(self.closet()['items'], [])
+        self.assertEqual(self.closet('F1')['items'], [self.shirt])
+        self.assertEqual(self.closet('F3')['items'], [self.shirt])
+        self.assertEqual(self.closet('F1')['outfits'], [])
+        self.assertEqual(len(self.closet()['groups']), 1)
+        self.assertTrue(self.tree.dump()['forms']['F1']['original_clothes'])
+
     def test_w04_independent_settings(self):
         self.edit('closet_setting', 'F3', field='enabled_here', value=True)
         self.edit('closet_setting', 'F1', field='enabled_here', value=False)
@@ -97,8 +137,9 @@ class TreeWardrobeIntegrationTests(TestCase):
         draft = self.closet()
         draft.update(mode='random', required_groups=['bottom'])
         self.edit('wardrobe', value=draft)
-        self.assertEqual(self.closet('F3')['mode'], 'random')
-        self.edit('closet_setting', field='mode', value='inherit')
+        self.assertEqual(self.closet('F2')['mode'], 'random')
+        with self.assertRaises(ValueError):
+            self.edit('closet_setting', field='mode', value='inherit')
         self.assertEqual(self.closet('F3')['mode'], 'ai_auto')
         self.assertEqual(self.closet('F3')['required_groups'], ['bottom'])
         self.assertEqual(self.closet('F1')['required_groups'], ['top'])
@@ -170,6 +211,41 @@ class TreeWardrobeIntegrationTests(TestCase):
         looks = wardrobe.manual_looks({'cast': ['C']}, {'C': {'wardrobe': saved}}, {'C': chosen})
         self.assertEqual(len(looks['C']['items']), 30)
 
+    def test_clear_local_preserves_ancestors_groups_and_unrelated_descendant_items(self):
+        forms = self.data['forms']
+        armor = forms['F2']['wardrobe']['items'][0]
+        boots = piece('shoes', '黑靴')
+        forms['F3']['wardrobe'] = dict(items=[boots], outfits=[
+            outfit('重甲', armor, boots), outfit('出行', self.shirt, boots)])
+        self.tree = FormTree(self.data)
+        root = self.closet('F1')
+        groups = self.closet()['groups']
+        self.deny('item', self.pants['id'])
+        self.edit('clear_local')
+        self.assertEqual(self.closet('F1'), root)
+        self.assertEqual(self.closet()['groups'], groups)
+        self.assertEqual(self.closet()['items'], [self.shirt, self.skirt])
+        self.assertEqual(self.closet('F3')['items'], root['items'] + [boots])
+        self.assertEqual([o['name'] for o in self.closet('F3')['outfits']], ['正装', '便装', '出行'])
+        before = self.tree
+        self.edit('clear_local')
+        self.assertIs(self.tree, before)
+
+    def test_clear_local_preview_and_undo(self):
+        state = example()
+        card = state['cards']['C']
+        card['form_tree'] = self.data
+        tree_cards.project(card)
+        body = dict(character='C', stamp=tree_editor.describe(state, 'C')['stamp'])
+        op = dict(action='clear_local', id='F2')
+        plan = tree_editor.request(state, dict(body, op=dict(op, preview=True)))
+        self.assertTrue(plan['changed'])
+        self.assertEqual(set(plan['affected']), {'半龙形态', '异色瞳'})
+        view = tree_editor.request(state, dict(body, op=op))
+        self.assertEqual(view['tree']['forms']['F2']['effective_wardrobe']['items'], self.closet('F1')['items'])
+        undo = tree_editor.request(state, dict(body, draft=view['draft'], op=dict(action='undo')))
+        self.assertEqual(undo['tree']['forms']['F2']['effective_wardrobe'], self.closet())
+
     def test_preview_undo_commit(self):
         state = example()
         card = state['cards']['C']
@@ -210,6 +286,9 @@ class TreeWardrobeIntegrationTests(TestCase):
         draft['items'].append(piece('shoes', '黑靴'))
         self.edit('wardrobe', value=draft)
         self.edit('copy_closet', 'F1', value='F2')
+        before = self.tree
+        self.edit('copy_closet', 'F1', value='F2')
+        self.assertIs(self.tree, before)
         draft = self.closet()
         self.assertEqual(len(draft['groups']), 2)
         self.assertEqual(sum(i['prompt'] == '黑靴' for i in draft['items']), 2)
@@ -218,7 +297,8 @@ class TreeWardrobeIntegrationTests(TestCase):
         wardrobe.clean(independent.card('F4')['wardrobe'], [])
         draft['mode'] = 'random'
         self.edit('wardrobe', value=draft)
-        self.assertEqual(self.closet('F3')['mode'], 'random')
+        self.assertEqual(self.closet('F2')['mode'], 'random')
+        self.assertEqual(self.closet('F3')['mode'], 'ai_auto')
 
     def test_context_error_reports_overflow(self):
         from unittest.mock import patch

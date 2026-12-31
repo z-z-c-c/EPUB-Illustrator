@@ -919,7 +919,7 @@ function openAppearanceVersion(projectId, character, card, version, remove) {
       fields.body_form = element('input');
       Object.assign(fields.body_form, {value: profile.body_form, maxLength: 240});
       fields.clothing_policy = element('select');
-      fields.clothing_policy.append(new Option('自动选衣或补衣', 'auto'), new Option('仅用原文或指定穿戴', 'grounded'),
+      fields.clothing_policy.append(new Option('自动选衣或补衣', 'auto'), new Option('仅用原文服装', 'grounded'),
         new Option('固定无服装', 'none'));
       fields.clothing_policy.value = profile.clothing_policy;
       traits = element('textarea');
@@ -1085,9 +1085,9 @@ function appendTraitRow(list, value, afterRemove) {
 
 function clothingPolicySelect(value) {
   const select = element('select');
-  select.append(new Option('自动选衣或补衣（适合人形生物）', 'auto'),
-    new Option('仅用原文或指定穿戴（适配非人形生物）', 'grounded'),
-    new Option('固定无服装（适配非人形生物）', 'none'));
+  select.append(new Option('自动选衣或补衣（日常穿衣角色，可按场景补充）', 'auto'),
+    new Option('仅用原文服装（偶尔穿衣角色，只使用原文服装）', 'grounded'),
+    new Option('固定无服装（非人形角色，始终无需穿戴）', 'none'));
   select.value = value || 'auto';
   return select;
 }

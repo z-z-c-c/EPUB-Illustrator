@@ -107,7 +107,11 @@ def clean(value, originals):
             raise ValueError('组名不能为空或重复。')
         group_ids.add(group_id)
         labels.add(label.casefold())
-        custom_groups.append({'id': group_id, 'label': label, 'conflicts': row.get('conflicts', [])})
+        group = {'id': group_id, 'label': label, 'conflicts': row.get('conflicts', [])}
+        copied_from = row.get('copied_from')
+        if isinstance(copied_from, str) and re.fullmatch(r'custom-[a-f\d]{32}', copied_from):
+            group['copied_from'] = copied_from
+        custom_groups.append(group)
     for row in custom_groups:
         conflicts = row['conflicts']
         if not isinstance(conflicts, list) or any(
@@ -176,9 +180,13 @@ def clean(value, originals):
 def copy_preview(source, target, originals, *, shared=False, reserved=()):
     source, target = clean(source, originals), clean(target, originals)
     remap_groups = {key: key for key in DEFAULT_IDS}
-    remap_groups.update({group['id']: 'custom-' + uuid.uuid4().hex for group in source['groups']})
     common = {group['id'] for group in target['groups']} if shared else set()
+    # A copied custom group gets a new ID. Reuse it on later imports, even after a rename.
+    prior = {g['copied_from']: g['id'] for g in target['groups'] if 'copied_from' in g}
+    remap_groups.update(prior)
     remap_groups.update({gid: gid for gid in common})
+    new_groups = [group for group in source['groups'] if group['id'] not in remap_groups]
+    remap_groups.update({group['id']: 'custom-' + uuid.uuid4().hex for group in new_groups})
     group_labels = {group_name_key(group['label']) for group in groups(target).values()}
     outfit_names = {group_name_key(outfit['name']) for outfit in target['outfits']}
     for branch in reserved:
@@ -198,9 +206,10 @@ def copy_preview(source, target, originals, *, shared=False, reserved=()):
         return result
 
     additions = [
-        {'id': remap_groups[group['id']], 'label': copy_name(group['label'], group_labels, '服装组'),
+        {'id': remap_groups[group['id']], 'copied_from': group['id'],
+         'label': copy_name(group['label'], group_labels, '服装组'),
          'conflicts': [remap_groups[key] for key in group['conflicts']]}
-        for group in source['groups'] if group['id'] not in common
+        for group in new_groups
     ]
     items = list(target['items'])
     signatures = {item_signature(item): item['id'] for item in items}
@@ -222,10 +231,22 @@ def copy_preview(source, target, originals, *, shared=False, reserved=()):
         signatures[signature] = copied['id']
 
     outfits = list(target['outfits'])
-    saved_outfits = {(group_name_key(row['name']), row['notes'], frozenset(row['item_ids'])) for row in outfits}
+    # Identical pieces can have different IDs when inherited from different forms.
+    pieces = {item['id']: item_signature(item) for item in items}
+
+    def outfit_key(name, notes, ids):
+        return name, notes, frozenset(pieces[key] for key in ids)
+
+    # Include the original name of numbered copies. NFKC normalizes full-width parentheses.
+    saved_outfits = set()
+    for row in outfits:
+        name = group_name_key(row['name'])
+        original = re.sub(r'\(副本(?: [0-9]+)?\)$', '', name)
+        for alias in {name, original}:
+            saved_outfits.add(outfit_key(alias, row['notes'], row['item_ids']))
     for row in source['outfits']:
         ids = [remap_items[key] for key in row['item_ids']]
-        if (group_name_key(row['name']), row['notes'], frozenset(ids)) in saved_outfits:
+        if outfit_key(group_name_key(row['name']), row['notes'], ids) in saved_outfits:
             continue
         outfits.append({**row, 'id': uuid.uuid4().hex, 'name': copy_name(row['name'], outfit_names, '套装'), 'item_ids': ids})
 

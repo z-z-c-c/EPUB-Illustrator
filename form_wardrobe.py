@@ -61,7 +61,9 @@ def validate(forms, order, ancestors):
                 raise ValueError('节点内原作编号重复。')
             originals.add(oid)
         closet = node.get('wardrobe', {})
-        if not isinstance(closet, dict) or type(closet.get('enabled_here', False)) is not bool:
+        if (not isinstance(closet, dict) or type(closet.get('enabled_here', False)) is not bool
+                or type(closet.get('disabled_here', False)) is not bool
+                or (closet.get('enabled_here') and closet.get('disabled_here'))):
             raise ValueError('形态衣柜格式错误。')
         if not closet:
             continue
@@ -103,18 +105,24 @@ def validate(forms, order, ancestors):
                 check('outfit' if kind == 'outfit_items' else kind, rid)
 
 
+def enabled_sources(forms, path):
+    """Only the current form can veto its activation. Ancestor vetoes do not propagate."""
+    if forms[path[0]].get('wardrobe', {}).get('disabled_here'):
+        return []
+    return [key for key in reversed(path) if forms[key].get('wardrobe', {}).get('enabled_here')]
+
+
 def resolve(forms, path):
     """Read all ancestor resources, then apply only this node's filters."""
     result = wardrobe.empty_closet()
     owners = {kind: {} for kind in KINDS}
-    enabled = []
+    enabled = enabled_sources(forms, path)
     for key in reversed(path):
         local = forms[key].get('wardrobe', {})
-        if local.get('enabled_here'):
-            enabled.append(key)
-        for setting in ('required_groups', 'mode'):
-            if setting in local:
-                result[setting] = deepcopy(local[setting])
+        if key == path[0] and 'mode' in local:
+            result['mode'] = local['mode']
+        if 'required_groups' in local:
+            result['required_groups'] = deepcopy(local['required_groups'])
         for kind, collection in KINDS.items():
             for row in local.get(collection, []):
                 result[collection].append(deepcopy(row))
@@ -152,8 +160,7 @@ def resolve(forms, path):
     available = {i['id'] for i in result['items']}
     result['outfits'] = [o for o in result['outfits']
                          if o['id'] not in blocked['outfit'] and available.issuperset(o['item_ids'])]
-    settings = {field: next((k for k in path if field in forms[k].get('wardrobe', {})), None)
-                for field in ('mode', 'required_groups')}
+    settings = {'required_groups': next((k for k in path if 'required_groups' in forms[k].get('wardrobe', {})), None)}
     return {'closet': result, 'owners': owners, 'enabled_by': enabled, 'unavailable_required': missing,
             'settings': settings}
 
@@ -227,10 +234,18 @@ def transfer(source, forms, branch, removed):
         if old.get(collection):
             local[collection] = deepcopy(old[collection]) + local.get(collection, [])
     if old.get('enabled_here'):
-        local['enabled_here'] = True
-    for field in ('mode', 'required_groups'):
-        if field in old:
-            local.setdefault(field, deepcopy(old[field]))
+        # Pass a deleted source through locally disabled nodes to the next enabled level.
+        disabled = set()
+        for key in branch:
+            if key != branch[0] and forms[key].get('parent_id') not in disabled:
+                continue
+            target = forms[key].setdefault('wardrobe', {})
+            if target.get('disabled_here'):
+                disabled.add(key)
+            else:
+                target['enabled_here'] = True
+    if 'required_groups' in old:
+        local.setdefault('required_groups', deepcopy(old['required_groups']))
     # Older wardrobes identified a restored item by matching the original's ID.
     for item in local.get('items', []):
         if item['id'] in mapping['item'] and item.get('source') == 'original':
@@ -322,7 +337,7 @@ def write_effective(forms, fid, value):
     for item in clean['items']:
         item.pop('source_form', None)
     local = forms[fid].setdefault('wardrobe', {})
-    if value['enabled'] != old['enabled']:
+    if value['enabled'] != old['enabled'] and not local.get('disabled_here'):
         local['enabled_here'] = value['enabled']
     for setting in ('mode', 'required_groups'):
         if clean[setting] != old[setting]:
@@ -394,7 +409,7 @@ def restore_originals(forms):
                    key=lambda k: len(path_to_root(forms, k)))
     for fid in order:
         path = path_to_root(forms, fid)
-        if not any(forms[key].get('wardrobe', {}).get('enabled_here') for key in path):
+        if not enabled_sources(forms, path):
             continue
         local = forms[fid].setdefault('wardrobe', {})
         groups = {g['id']: g for g in wardrobe.DEFAULT_GROUPS}
@@ -490,18 +505,31 @@ def edit(tree, op):
         set_rule(forms, fid, field, op['trait'], value)
     elif action == 'delete_resource':
         remove(forms, fid, field, op['trait'])
+    elif action == 'clear_local':
+        local = node.get('wardrobe', {})
+        items = {item['id'] for item in local.get('items', [])}
+        outfits = {outfit['id'] for outfit in local.get('outfits', [])}
+        if items or outfits:
+            _delete(forms, {'item': items, 'outfit': outfits, 'group': set()})
     elif action == 'closet_setting':
-        if field == 'enabled_here' and type(value) is bool:
-            node.setdefault('wardrobe', {})[field] = value
-        elif field in ('mode', 'required_groups'):
+        if field == 'activation' or (field == 'enabled_here' and type(value) is bool):
+            if field == 'enabled_here':
+                value = 'on' if value else 'inherit'
+            if value not in ('on', 'inherit', 'deny'):
+                raise ValueError('衣柜开启方式无效。')
+            local = node.setdefault('wardrobe', {})
+            local['enabled_here'] = value == 'on'
+            if value == 'deny':
+                local['disabled_here'] = True
+            else:
+                local.pop('disabled_here', None)
+        elif field == 'required_groups':
             if value == 'inherit':
                 node.get('wardrobe', {}).pop(field, None)
             elif value == 'local':
                 node.setdefault('wardrobe', {})[field] = tree.wardrobe(fid)['closet'][field]
             else:
                 raise ValueError('选衣设置无效。')
-        elif field == 'clothing_policy' and value == 'inherit':
-            node.pop(field, None)
         else:
             raise ValueError('未知的衣柜设置。')
     elif action == 'copy_closet':

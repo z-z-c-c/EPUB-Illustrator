@@ -44,6 +44,17 @@ class TreeEditorTests(unittest.TestCase):
         changes = {k: self.view[k] for k in ('stamp', 'draft')}
         return app.Handler.edit_cards(None, self.state, {'C': changes})
 
+    def test_clothing_policy_is_local(self):
+        field = 'clothing_policy'
+        self.send('policy', 'F1', field=field, value='grounded')
+        self.assertEqual(self.view['tree']['forms']['F2']['resolved'][field], 'auto')
+        self.send('policy', 'F2', field=field, value='grounded')
+        self.send('policy', 'F1', field=field, value='auto')
+        self.assertEqual(self.view['tree']['forms']['F2']['resolved'][field], 'grounded')
+        self.assertEqual(self.view['tree']['forms']['F3']['resolved'][field], 'auto')
+        with self.assertRaises(ValueError):
+            self.send('closet_setting', field=field, value='inherit')
+
     def test_source_and_impact(self):
         self.assertEqual(self.view['tree']['forms']['F1']['impact']['fields']['hair_color'], [3, 1, 1])
         self.send('edit', 'F3', section='fields', trait='hair_color', mode='source', value='red hair')

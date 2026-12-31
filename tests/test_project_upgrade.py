@@ -26,6 +26,7 @@ class ReleaseTests(TestCase):
         self.path = self.folder / 'project.json'
         self.backup = self.folder / 'project.before-form-tree.json'
         state.pop('form_tree_version')
+        state.pop('local_clothing_settings')
         settings = state['settings']
         for field in ('allow_appearance_versions', 'allow_model_clothing_exclusion', *app.CARD_SETTINGS,
                       *app.IDENTITY_SETTINGS, *app.SCENE_OUTPUT_SETTINGS, 'analysis_batch_scene_limit'):
@@ -40,6 +41,28 @@ class ReleaseTests(TestCase):
         raw = json.dumps(self.state, ensure_ascii=False).encode()
         self.path.write_bytes(raw)
         return raw
+
+    def test_local_clothing_choices_preserve_old_values_once(self):
+        from test_tree_editor import example
+        self.state.update(form_tree_version=1, cards=example()['cards'])
+        card = self.state['cards']['C']
+        for key in ('form_tree', 'initial_form_tree'):
+            forms = card[key]['forms']
+            forms['F1'].update(clothing_policy='grounded', wardrobe={'mode': 'random'})
+            forms['F3']['clothing_policy'] = 'auto'
+        raw = self.write()
+        state = app.read(self.folder)
+        self.assertEqual(raw, self.path.read_bytes())
+        for key in ('form_tree', 'initial_form_tree'):
+            forms = state['cards']['C'][key]['forms']
+            self.assertEqual(forms['F2']['clothing_policy'], 'grounded')
+            self.assertEqual(forms['F3']['clothing_policy'], 'auto')
+            self.assertEqual(forms['F3']['wardrobe']['mode'], 'random')
+        forms = state['cards']['C']['form_tree']['forms']
+        forms['F4'] = dict(name='新形态', parent_id='F1')
+        app.save(self.folder, state)
+        reopened = app.read(self.folder)
+        self.assertEqual(reopened['cards']['C']['form_tree']['forms'], forms)
 
     def completed(self):
         original = dict(id='shirt', group='top', prompt='white shirt', source='original', anchor='c1p1')

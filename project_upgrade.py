@@ -3,7 +3,7 @@ from copy import deepcopy
 import json
 import math
 
-from form_tree import read_card
+from form_tree import FormTree, read_card
 import planner
 import tree_cards
 import tree_scenes
@@ -12,6 +12,29 @@ import wardrobe
 
 VERSION = 1
 RELEASE = 'c225038'
+
+
+def localize_clothing_settings(state):
+    """Freeze previously inherited choices in memory until the next normal save."""
+    for card in state.get('cards', {}).values():
+        for field in ('form_tree', 'initial_form_tree'):
+            data = card.get(field)
+            if not data:
+                continue
+            tree = FormTree(data)
+            forms = data['forms']
+            pending = list(tree.children(None))
+            for fid in pending:
+                pending.extend(tree.children(fid))
+                node = forms[fid]
+                if not node.get('parent_id'):
+                    continue
+                parent = forms[node['parent_id']]
+                if 'clothing_policy' in parent:
+                    node.setdefault('clothing_policy', parent['clothing_policy'])
+                if 'mode' in parent.get('wardrobe', {}):
+                    node.setdefault('wardrobe', {}).setdefault('mode', parent['wardrobe']['mode'])
+    state['local_clothing_settings'] = True
 
 
 def required(state):
@@ -81,7 +104,7 @@ def convert(state, defaults):
         if wardrobe.cast_slots(scene, state['cards']) != wardrobe.cast_slots(scene, updated['cards']):
             raise ValueError('转换会改变出镜位置，原文件已保留。')
     tree_scenes.bind_new(updated['scenes'], updated['cards'])
-    updated.update(form_tree_version=VERSION, migrated_from=RELEASE)
+    updated.update(form_tree_version=VERSION, migrated_from=RELEASE, local_clothing_settings=True)
     return updated
 
 

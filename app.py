@@ -147,6 +147,8 @@ def read(folder, filename='project.json'):
             project_upgrade.backup(path, raw, atomic)
             save(folder, updated)
             return updated
+        if 'form_tree_version' in state and not state.get('local_clothing_settings'):
+            project_upgrade.localize_clothing_settings(state)
         return state
 
 
@@ -183,7 +185,7 @@ def create_project(source, settings=None, *, source_format='epub'):
             shutil.copyfile(source / 'book.json', folder / 'book.json')
             book = read(folder, 'book.json')
         (folder / 'images').mkdir()
-        state = {'id': project_id, 'form_tree_version': project_upgrade.VERSION,
+        state = {'id': project_id, 'form_tree_version': project_upgrade.VERSION, 'local_clothing_settings': True,
                  'chapter_count': len(book['chapters']), 'status': 'imported', 'stage': 'setup',
                  'source_format': source_format, 'chapter_titles_detected': chapter_titles_detected,
                  'message': f'{source_format.upper()} 已导入', 'settings': {**DEFAULTS, **settings},

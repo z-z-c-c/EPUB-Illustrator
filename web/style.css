@@ -296,7 +296,6 @@ summary { cursor: pointer; font-weight: 650; }
 .tree-identity { display: grid; grid-template-columns: 1fr minmax(160px, 34%); gap: 16px; align-items: center; }
 .tree-tools { padding-top: 12px; border-top: 1px solid var(--border); }
 .tree-tools strong, .tree-head h3 { margin-right: auto; }
-.tree-tools .hint { flex-basis: 100%; text-align: right; }
 .tree-area { display: grid; grid-template-columns: minmax(185px, 23%) minmax(0, 1fr); gap: 20px; }
 .tree-list { background: #f3f4ec; align-self: start; padding: 6px; border-radius: 10px; max-height: 70vh; overflow: auto; }
 .tree-list .tree-node { display: flex; align-items: center; width: 100%; gap: 7px; background: transparent; border: 1px solid transparent; color: var(--ink); text-align: left; padding: 9px 6px 9px calc(7px + 12px * var(--depth)); }
@@ -349,13 +348,43 @@ summary { cursor: pointer; font-weight: 650; }
   .tree-assignment, #card-review .tree-assignment { grid-template-columns: 1fr; }
 }
 
-.tree-closet { display: grid; gap: 10px; padding: 14px; border: 1px solid var(--border); border-radius: 10px; background: #f7f8f2; min-width: 0; }
+.tree-closet { display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; padding: 14px 16px; border: 1px solid var(--border); border-radius: 10px; background: #f7f8f2; min-width: 0; container-type: inline-size; }
+.closet-head:not(:only-child) { border-bottom: 1px solid var(--border); padding-bottom: 12px; }
+.closet-head h3 { margin-right: 6px; }
+.closet-activation { display: inline-flex; background: white; border: 1px solid #aabdb0; border-radius: 7px; overflow: hidden; }
+.closet-activation label { position: relative; cursor: pointer; }
+.closet-activation label + label { border-left: 1px solid #aabdb0; }
+#card-review .closet-activation input[type="radio"] { position: absolute; inset: 0; margin: 0; height: 100%; width: 100%; opacity: 0; cursor: pointer; }
+.closet-activation span { display: block; padding: 6px 12px; font-size: 13px; white-space: nowrap; }
+.closet-activation label:hover span { background: var(--wash); }
+.closet-activation input:checked + span { background: var(--green); color: white; }
+.closet-activation input:focus-visible + span { outline: 2px solid currentColor; outline-offset: -4px; }
+.closet-state { color: var(--muted); font-weight: 600; font-size: 13px; }
+.closet-state.is-enabled { color: var(--green); }
+.closet-summary { margin-left: auto; color: var(--muted); font-size: 13px; font-variant-numeric: tabular-nums; }
+.tree-editor .closet-clear { display: flex; flex-wrap: wrap; gap: 8px; margin-left: auto; }
+.closet-control { display: grid; grid-template-columns: 5em minmax(0, 1fr); gap: 10px; align-items: center; font-size: 14px; }
+.closet-control .tree-closet-line select { width: min(36cqi, 320px); min-width: 0; max-width: 100%; }
+@container (max-width: 680px) {
+  .closet-head.tree-closet-line { gap: 5px; }
+  .closet-head h3 { margin-right: 0; }
+  .closet-activation span { padding-inline: 7px; }
+}
+@container (max-width: 580px) {
+  .closet-control { grid-template-columns: minmax(0, 1fr); gap: 5px; }
+  .closet-control .tree-closet-line select { width: 100%; }
+  .closet-summary { margin-left: 0; }
+}
 .tree-closet-line { display: flex; align-items: center; flex-wrap: wrap; gap: 7px; min-width: 0; font-size: 14px; }
-.tree-closet-line > .tree-closet-line { padding-right: 9px; border-right: 1px solid var(--border); }
 .tree-closet-line select { max-width: min(300px, 100%); }
 .tree-closet-line button, .tree-closet-line select { padding: 6px 9px; font-size: 13px; }
 .tree-closet-line .closet-origin { color: hsl(var(--tone) 48% 26%); background: hsl(var(--tone) 40% 94%); border-color: hsl(var(--tone) 32% 80%); overflow-wrap: anywhere; }
 .tree-closet-line .closet-origin:hover { outline: 1px solid currentColor; }
 .tree-editor .wardrobe-item { flex-wrap: wrap; }
 .tree-editor .wardrobe-body { margin-top: 0; }
+.tree-editor .wardrobe-editor { border-top: 0; padding-top: 0; }
+.tree-editor .wardrobe-body > .wardrobe-controls { gap: 8px; align-items: center; }
+#card-review .tree-editor .wardrobe-body > .wardrobe-controls > label { display: flex; align-items: center; gap: 9px; flex-wrap: wrap; }
+.tree-editor .wardrobe-body > .wardrobe-controls :is(select, button) { font-size: 13px; padding: 7px 10px; }
+.tree-editor .wardrobe-body > .hint:empty { display: none; }
 .tree-editor .wardrobe-group > .tree-closet-line { margin: 8px 0; }

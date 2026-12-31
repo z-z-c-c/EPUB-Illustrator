@@ -855,8 +855,12 @@ function buildWardrobeEditor(card, defaults, importOptions) {
     });
     controls.append(importButton);
   }
-  if (tree) clearWardrobe.textContent = '从来源清空可用衣物';
-  controls.append(clearWardrobe);
+  if (tree) {
+    clearWardrobe.textContent = '从来源清空可用衣物';
+    const clearActions = element('div', undefined, 'closet-clear');
+    clearActions.append(tree.clearLocal, clearWardrobe);
+    controls.append(clearActions);
+  } else controls.append(clearWardrobe);
   const outfits = element('details', undefined, 'wardrobe-group');
   const outfitHeading = element('summary');
   const addOutfit = wardrobeButton('添加套装', () => {
@@ -875,9 +879,17 @@ function buildWardrobeEditor(card, defaults, importOptions) {
   body.append(controls, selectionHint, feedback, undoDelete, undoClear, outfits, groupList);
   panel.append(toggleLabel, body);
 
-  function drawOutfits() {
-    outfitHeading.textContent = `整套服装 · ${draft.outfits.length} 套`;
+  function updateCounts() {
+    if (tree) {
+      tree.summary.textContent = `${draft.items.length} 件散件 · ${draft.outfits.length} 套搭配`;
+      tree.clearLocal.disabled = !tree.hasLocal() && !draft.items.some(i => !tree.saved('item', i.id))
+        && !draft.outfits.some(o => !tree.saved('outfit', o.id));
+    }
     clearWardrobe.disabled = !draft.items.length && !draft.outfits.length;
+  }
+  function drawOutfits() {
+    updateCounts();
+    outfitHeading.textContent = `整套服装 · ${draft.outfits.length} 套`;
     const definitions = [...defaults, ...draft.groups];
     openPicker?.close();
     outfitControls.clear();
@@ -1002,13 +1014,13 @@ function buildWardrobeEditor(card, defaults, importOptions) {
       const addItem = wardrobeButton('添加条目', () => {
         const item = { id: wardrobeId(), group: group.id, prompt: '' };
         draft.items.push(item);
-        clearWardrobe.disabled = false;
         syncItems();
         itemRows.get(item.id).querySelector('textarea').focus();
       });
       section.append(addItem);
 
       function syncItems() {
+        updateCounts();
         const groupItems = items();
         drawHeading();
         for (const item of groupItems) {

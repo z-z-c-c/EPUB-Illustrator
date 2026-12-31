@@ -193,10 +193,16 @@ function drawTreeCardEditor(key, card, allowRedraw) {
     return next;
   }
   async function closetUpdate(op) {
+    if (op.action === 'deny') {
+      view = await request(op);
+      updateUndo();
+      return true;
+    }
     const plan = await request({...op, preview: true});
     if (!plan.changed) {
       if (op.action === 'collect') notice('已开启衣柜的形态均已整理。');
       if (op.action === 'copy_closet') notice('目标衣柜已有这些服装。');
+      if (op.action === 'clear_local') notice('本形态没有自有散件或套装。');
       return;
     }
     const messages = [];
@@ -204,9 +210,11 @@ function drawTreeCardEditor(key, card, allowRedraw) {
     if (plan.outfits.length) messages.push('不再可用的套装　' + plan.outfits.join('、'));
     if (plan.invalid.length) messages.push('保存后需要重新选衣　' + plan.invalid.join('、'));
     if (op.action === 'delete_resource') messages.unshift('从来源删除此项，同时移除依赖它的套装和引用。');
+    if (op.action === 'clear_local') messages.unshift('清空「' + forms()[op.id].name +
+      '」自有的全部散件和套装，保留继承的衣物。后代中引用这些散件的套装也会删除。');
     if (op.action === 'copy_closet') messages.unshift('将可用衣物和套装复制到「' + forms()[op.id].name + '」，保留原有内容。');
     if (op.action === 'collect') messages.unshift('仅为主动开启或继承开启衣柜的形态恢复各自的原作服装，保留自建衣物。');
-    if ((plan.invalid.length || plan.outfits.length || ['delete_resource', 'copy_closet', 'collect'].includes(op.action))
+    if ((plan.invalid.length || plan.outfits.length || ['delete_resource', 'clear_local', 'copy_closet', 'collect'].includes(op.action))
         && !window.confirm(messages.join('\n') + '\n继续操作？')) return false;
     view = await request(op);
     updateUndo();
@@ -222,8 +230,10 @@ function drawTreeCardEditor(key, card, allowRedraw) {
   function changeCloset(op) {
     enqueue(async () => {
       await flushCloset();
-      if (op) await closetUpdate({id: selected, ...op});
+      await closetUpdate({id: selected, ...op});
+      const refocus = extra.querySelector('.closet-activation input:focus');
       draw();
+      if (refocus) extra.querySelector('.closet-activation input:checked')?.focus({preventScroll: true});
     });
   }
   function select(id, focus = false) {
@@ -446,8 +456,7 @@ function drawTreeCardEditor(key, card, allowRedraw) {
       wardrobeButton(title, () => treeInput(title, initial, name => run({action, id, name})));
     updateUndo();
     toolbar.replaceChildren(element('strong', '形态树 · ' + total),
-      add('新增根形态', 'add', null), undo, wardrobeButton('恢复原始形态树', () => preview('restore')),
-      element('span', '撤销仅限本次编辑，保存角色卡后清空', 'hint'));
+      add('新增根形态', 'add', null), undo, wardrobeButton('恢复原始形态树', () => preview('restore')));
     drawList();
     const header = element('div', undefined, 'card-actions tree-head');
     const remove = wardrobeButton('删除形态', () => preview('delete'));
@@ -492,7 +501,7 @@ function drawTreeCardEditor(key, card, allowRedraw) {
     extra.replaceChildren();
     if (view.positions.length && total > 1) extra.append(positions());
     extra.append(closetEditor.panel);
-    extra.append(clothing.panel);
+    if (node.effective_wardrobe.enabled) extra.append(clothing.panel);
     updateUndo();
   }
   draw();
@@ -505,7 +514,15 @@ function treeClosetControls(forms, fid, go, change) {
   const panel = element('section', undefined, 'tree-closet');
   const ancestors = [];
   for (let id = node.parent_id; id; id = forms[id].parent_id) ancestors.push(id);
+  ancestors.reverse();
   const line = () => element('div', undefined, 'tree-closet-line');
+  function controlRow(label, ...controls) {
+    const row = element('div', undefined, 'closet-control');
+    const actions = line();
+    actions.append(...controls);
+    row.append(element('strong', label), actions);
+    panel.append(row);
+  }
   function badge(id) {
     const button = wardrobeButton((id === fid ? '本形态 · ' : '来自 ') + forms[id].name, () => go(id));
     button.className = 'closet-origin';
@@ -529,67 +546,60 @@ function treeClosetControls(forms, fid, go, change) {
     if (saved(kind, id)) row.append(wardrobeButton('从来源删除', () => remove(kind, id)));
     return row;
   }
+  const closet = node.effective_wardrobe;
   const head = line();
-  const active = element('input');
-  active.type = 'checkbox';
-  active.checked = !!local.enabled_here;
-  active.onchange = () => {
-    const value = active.checked;
-    active.checked = !value;
-    setting('enabled_here', value);
-  };
-  const toggle = element('label');
-  toggle.append(active, ' 本形态主动开启');
-  head.append(element('h3', '自定义衣柜'), toggle, element('strong', enabled.length ? '已开启' : '未开启'));
-  for (const id of enabled) head.append(badge(id));
-  panel.append(head);
-  if (enabled.some(id => id !== fid)) {
-    panel.append(element('p', '祖先形态已开启衣柜。取消本形态主动开启后，仍会跟随祖先。', 'hint'));
+  head.classList.add('closet-head');
+  const active = element('div', undefined, 'closet-activation');
+  active.setAttribute('role', 'radiogroup');
+  active.setAttribute('aria-label', '自定义衣柜开启方式');
+  const activation = local.disabled_here ? 'deny' : local.enabled_here ? 'on' : 'inherit';
+  const groupName = 'closet-activation-' + wardrobeId();
+  for (const [value, text] of [['on', '开启'], ['inherit', '继承'], ['deny', '否决开启']]) {
+    const option = element('label');
+    const radio = element('input');
+    Object.assign(radio, {type: 'radio', name: groupName, value, checked: value === activation});
+    radio.onchange = () => {
+      // Keep the confirmed choice if saving the pending wardrobe draft fails.
+      active.querySelector('input[value="' + activation + '"]').checked = true;
+      setting('activation', value);
+    };
+    option.append(radio, element('span', text));
+    active.append(option);
   }
-  const commands = line();
-  const originalCount = Object.values(forms).reduce((n, form) => n + (form.original_clothes?.length || 0), 0);
+  const state = element('span', closet.enabled ? '已开启' : '未开启', 'closet-state');
+  state.classList.toggle('is-enabled', closet.enabled);
+  head.append(element('h3', '自定义衣柜'), active, state);
+  if (activation === 'inherit' && enabled.length) head.append(badge(enabled.at(-1)));
   const collect = wardrobeButton('整理原作服装', () => change({action: 'collect'}));
-  const eligibleCount = Object.values(forms).filter(form => form.effective_wardrobe.enabled)
-    .reduce((n, form) => n + (form.original_clothes?.length || 0), 0);
-  collect.disabled = !eligibleCount;
+  collect.disabled = !Object.values(forms).some(form => form.effective_wardrobe.enabled && form.original_clothes?.length);
   collect.title = '仅整理本角色已开启衣柜的形态（含继承开启）';
-  commands.append(collect, element('span', `全角色共 ${originalCount} 条原作记录，可整理 ${eligibleCount} 条（含继承开启）`, 'hint'));
+  head.append(collect);
+  panel.append(head);
+  if (ancestors.length) {
+    const owner = settings.required_groups;
+    controlRow('强制选择', owner ? badge(owner) : element('span', '默认', 'hint'),
+      owner === fid
+        ? wardrobeButton('恢复继承', () => setting('required_groups', 'inherit'))
+        : wardrobeButton('独立设置', () => setting('required_groups', 'local')));
+  }
   const others = Object.keys(forms).filter(id => id !== fid);
   if (others.length) {
     const target = element('select');
     target.setAttribute('aria-label', '复制衣柜的其他形态');
     for (const id of others) target.append(new Option(formPath(forms, id), id));
-    commands.append(target,
-      wardrobeButton('从该形态复制', () => change({action: 'copy_closet', value: target.value})),
-      wardrobeButton('复制到该形态', () => change({action: 'copy_closet', id: target.value, value: fid})));
+    controlRow('复制衣柜', target,
+      wardrobeButton('所选形态 → 本形态', () => change({action: 'copy_closet', value: target.value})),
+      wardrobeButton('本形态 → 所选形态', () => change({action: 'copy_closet', id: target.value, value: fid})));
   }
-  panel.append(commands);
   if (ancestors.length) {
-    const config = line();
-    const policy = [fid, ...ancestors].find(id => Object.hasOwn(forms[id], 'clothing_policy'));
-    for (const [field, label, owner] of [['mode', '选衣方式', settings.mode],
-      ['required_groups', '强制组', settings.required_groups], ['clothing_policy', '服装策略', policy]]) {
-      const group = line();
-      group.append(element('span', label));
-      if (owner) group.append(badge(owner));
-      else group.append(element('span', '默认', 'hint'));
-      if (owner === fid) group.append(wardrobeButton('恢复继承', () => setting(field, 'inherit')));
-      else group.append(wardrobeButton('独立设置', () => field === 'clothing_policy'
-        ? change({action: 'policy', field, value: node.resolved.clothing_policy}) : setting(field, 'local')));
-      config.append(group);
-    }
-    panel.append(config);
-    const exclude = line();
     const origin = element('select');
     origin.setAttribute('aria-label', '否决衣柜来源');
     for (const id of ancestors) {
       if (!rules.some(r => r.kind === 'source' && r.id === id)) origin.append(new Option(formPath(forms, id), id));
     }
     if (origin.options.length) {
-      exclude.append(origin, wardrobeButton('否决此来源全部服装', () => rule('source', origin.value, true)));
-      panel.append(exclude);
+      controlRow('否决来源', origin, wardrobeButton('否决此来源全部服装', () => rule('source', origin.value, true)));
     }
-    panel.append(element('p', '修改和删除会同步到来源。否决仅限当前形态，子形态仍可使用。', 'hint'));
   }
   const labels = {source: '来源', group: '服装组', item: '散件', outfit: '仅套装', outfit_items: '套装及散件'};
   for (const {kind, id} of rules) {
@@ -602,17 +612,15 @@ function treeClosetControls(forms, fid, go, change) {
       wardrobeButton('解除否决', () => rule(kind, id, false)));
     panel.append(row);
   }
-  const closet = node.effective_wardrobe;
-  if (missing.length) panel.append(element('p', '有 ' + missing.length + ' 个强制组被否决，本形态暂不使用。', 'hint'));
+  if (missing.length) panel.append(element('p', '有 ' + missing.length + ' 个设为「强制选择」的服装组被否决，本形态暂不使用。', 'hint'));
   if (closet.enabled && closet.mode === 'ai_outfit' && !closet.outfits.length) {
     panel.append(element('p', '没有可选套装。请解除否决、添加套装或修改选衣方式后再保存。', 'error'));
   }
-  if (closet.enabled) {
-    const apply = wardrobeButton('应用衣柜编辑', () => change(null));
-    const summary = line();
-    summary.append(element('strong', closet.items.length + ' 件散件 · ' + closet.outfits.length + ' 套搭配'), apply,
-      element('span', '应用后可整体撤销，保存角色卡时写入项目。', 'hint'));
-    panel.append(summary);
-  }
-  return {panel, tools, saved, remove};
+  const summary = element('span', '', 'closet-summary');
+  if (closet.enabled) head.append(summary);
+  const clearLocal = wardrobeButton('清空本形态衣物', () => change({action: 'clear_local'}));
+  clearLocal.title = '清空本形态自有的散件和套装，保留继承的衣物';
+  clearLocal.classList.add('danger-text');
+  const hasLocal = () => local.items?.length || local.outfits?.length;
+  return {panel, tools, saved, remove, summary, clearLocal, hasLocal};
 }

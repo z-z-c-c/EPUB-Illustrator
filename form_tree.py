@@ -181,7 +181,7 @@ class FormTree:
         for current in reversed(pending):
             node = self._forms[current]
             parent = self._profiles.get(node.get('parent_id'), {})
-            profile = {field: node.get(field, parent.get(field, default))
+            profile = {field: node.get(field, default if field == 'clothing_policy' else parent.get(field, default))
                        for field, default in POLICIES.items()}
             for section in SECTIONS:
                 profile[section] = {**parent.get(section, {}), **{
@@ -417,7 +417,7 @@ class FormTree:
             node = forms[child]
             node['parent_id'] = parent
             for policy in POLICIES:
-                if policy in source:
+                if policy != 'clothing_policy' and policy in source:
                     node.setdefault(policy, source[policy])
             for section in SECTIONS:
                 if source.get(section):

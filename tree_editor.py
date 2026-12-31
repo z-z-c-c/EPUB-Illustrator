@@ -135,6 +135,9 @@ def _assign(tree, scenes, op):
     raise ValueError('出镜位置不存在。')
 
 
+CLOSET_ACTIONS = {'wardrobe', 'collect', 'deny', 'delete_resource', 'clear_local', 'closet_setting', 'copy_closet'}
+
+
 def _change(tree, op):
     action, fid = op.get('action'), op.get('id')
     if action in ('add', 'copy'):
@@ -166,7 +169,7 @@ def _change(tree, op):
             raise ValueError('无效的形态设置。')
         data['forms'][fid][field] = op.get('value')
         return tree._updated(data), fid
-    if action in ('wardrobe', 'collect', 'deny', 'delete_resource', 'closet_setting', 'copy_closet'):
+    if action in CLOSET_ACTIONS:
         return form_wardrobe.edit(tree, op), fid
     raise ValueError('不支持该形态操作。')
 
@@ -306,7 +309,7 @@ def request(state, body):
             else:
                 tree, focus = _change(tree, op)
                 if op.get('preview'):
-                    if action not in ('wardrobe', 'collect', 'deny', 'delete_resource', 'closet_setting', 'copy_closet'):
+                    if action not in CLOSET_ACTIONS:
                         raise ValueError('不支持的衣柜预览。')
                     return _closet_preview(draft.tree, tree, scenes)
             if tree is draft.tree and scenes == draft.scenes:

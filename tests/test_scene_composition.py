@@ -428,10 +428,33 @@ class SceneCompositionTests(unittest.TestCase):
         self.assertEqual(copied_item['group'], copied_mantle['id'])
         self.assertEqual(closet['outfits'][1]['item_ids'], [target_top['id'], copied_item['id']])
         self.assertEqual(wardrobe.clean(closet, [original]), closet)
+        repeated = wardrobe.copy_preview(source, closet, [original])
+        self.assertFalse(repeated['changed'])
+        self.assertEqual(repeated['wardrobe'], closet)
+        self.assertEqual(repeated['renamed'], [])
         empty = wardrobe.copy_preview(source, wardrobe.empty_closet(), [original])['wardrobe']
         self.assertEqual(empty['mode'], 'ai_outfit')
         self.assertEqual(empty['required_groups'], [empty['groups'][0]['id']])
         self.assertEqual(source['outfits'][0]['item_ids'], [top['id'], mantle['id']])
+
+    def test_repeat_copy_checks_numbered_outfits_by_notes_and_pieces(self):
+        top = dict(id='a' * 32, group='top', prompt='blue shirt')
+        shoes = dict(id='b' * 32, group='shoes', prompt='boots')
+        outfit = dict(id='c' * 32, name='战斗服', notes='夜间', item_ids=[top['id'], shoes['id']])
+        source = dict(wardrobe.empty_closet(), items=[top, shoes], outfits=[outfit])
+        target = dict(wardrobe.empty_closet(), items=[top, shoes], outfits=[
+            dict(outfit, id='d' * 32, notes='白天'),
+            dict(outfit, id='e' * 32, name='战斗服（副本）', item_ids=[top['id']])])
+        first = wardrobe.copy_preview(source, target, [])['wardrobe']
+        self.assertEqual(first['outfits'][-1]['name'], '战斗服（副本 2）')
+        outfit['item_ids'].reverse()
+        self.assertFalse(wardrobe.copy_preview(source, first, [])['changed'])
+        outfit['notes'] = '雨天'
+        updated = wardrobe.copy_preview(source, first, [])['wardrobe']
+        self.assertEqual(updated['outfits'][-1]['name'], '战斗服（副本 3）')
+        self.assertFalse(wardrobe.copy_preview(source, updated, [])['changed'])
+        outfit['name'] = '雨衣'
+        self.assertEqual(wardrobe.copy_preview(source, updated, [])['added']['outfits'], 1)
 
     def test_merge_into_specific_form_preserves_existing_target_slots_and_historical_images(self):
         profile = {'colors': self.colors, 'traits': [], 'body_form': 'small bird'}
