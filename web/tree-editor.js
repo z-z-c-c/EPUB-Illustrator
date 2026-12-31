@@ -387,12 +387,11 @@ function drawTreeCardEditor(key, card, allowRedraw) {
     }
     sidebar.replaceChildren();
     const stack = children.get(null).map(id => [id, 0]).reverse();
-    function append(id, label, depth, group) {
+    function append(id, label, depth, group, hue) {
       const node = forms()[id];
       const button = wardrobeButton('', () => go(id));
       button.className = 'tree-node';
       button.style.setProperty('--depth', Math.min(7, depth));
-      const hue = group ? (162 + depth * 137) % 360 : formHue(id);
       button.style.setProperty('--node-color', `hsl(${hue} 45% 38%)`);
       button.title = formPath(forms(), id);
       if (!group && selected === id) button.setAttribute('aria-current', 'true');
@@ -403,9 +402,10 @@ function drawTreeCardEditor(key, card, allowRedraw) {
       const [id, depth] = stack.pop();
       const branch = children.get(id);
       const node = forms()[id];
-      append(id, node.name + (id === view.tree.default_form_id ? ' · 默认' : ''), depth, !!branch);
+      const hue = branch ? (162 + depth * 137) % 360 : formHue(id);
+      append(id, node.name + (id === view.tree.default_form_id ? ' · 默认' : ''), depth, !!branch, hue);
       if (branch) {
-        append(id, '基础形态', depth + 1, false);
+        append(id, '基础形态', depth + 1, false, hue);
         for (const child of branch.slice().reverse()) stack.push([child, depth + 1]);
       }
     }
