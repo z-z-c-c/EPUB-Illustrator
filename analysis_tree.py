@@ -52,7 +52,7 @@ class Forest:
                 if fid in retired:
                     raise ValueError(f'{fid} has been merged or retired. Use a current or fresh form ID')
                 previous = nodes.get(fid)
-                if catalog and owner not in turn.prior_ids:
+                if catalog and owner not in turn.prior_ids and not turn.direct:
                     prior = turn.prior.get(name_key(person), {}).get('prior_form', {})
                     if any(span.get('from') == 'BATCH_START' for span in row['ranges']) and prior:
                         matches = [d for d in catalog.values() if d['form'] == prior['name']]
@@ -61,7 +61,11 @@ class Forest:
                                    if name_key(d['label']) == name_key(row.get('name') or '')]
                     if len(matches) == 1:
                         previous = nodes[matches[0]['id']]
-                if previous:
+                if previous and turn.direct:
+                    node = previous
+                    if row.get('name') and row['name'] != previous['label']:
+                        node.update(label=_id(row['name']), provisional=False)
+                elif previous:
                     if row.get('name') and row['name'] != previous['label'] and not any(
                             op == 'rename_forms' and edit.get('id') == fid and edit.get('name') == row['name']
                             for op, edit in turn.edits[owner]):
@@ -87,14 +91,18 @@ class Forest:
         for owner, nodes in self.nodes.items():
             for fid, node in list(nodes.items()):
                 row = self.inputs.get((owner, fid), {})
-                if fid not in self.old[owner] and node.get('parent_id') is not None:
-                    node['parent_id'] = self.lookup(owner, node['parent_id'])
-                if 'parent_id' in row and fid in self.old[owner] and row['parent_id'] != node['parent_id']:
-                    raise ValueError('Use reparent with evidence to change an existing parent')
+                if 'parent_id' in row:
+                    parent = row['parent_id']
+                    if turn.direct or fid not in self.old[owner]:
+                        node['parent_id'] = self.lookup(owner, parent) if parent is not None else None
+                    elif parent != node['parent_id']:
+                        raise ValueError('Use reparent with evidence to change an existing parent')
+                if turn.direct and 'body_reference' in row and row['body_reference'] is None:
+                    node.pop('body_reference', None)
                 if row.get('body_reference') is not None:
                     body = self._body(owner, row['body_reference'], row['anchor'])
                     old = node.get('body_reference')
-                    if fid in self.old[owner] and (not old or
+                    if not turn.direct and fid in self.old[owner] and (not old or
                             (body['name'], body['form']) != (old['name'], old['form'])):
                         raise ValueError('Cannot replace an established body')
                     node['body_reference'] = body
@@ -106,6 +114,8 @@ class Forest:
     def lookup(self, owner, fid):
         _id(fid)
         actual = self.local.get((owner, fid), fid)
+        if self.turn.direct and actual not in self.nodes[owner]:
+            actual = next((k for k, d in self.nodes[owner].items() if actual in d.get('merged_ids', [])), actual)
         if actual not in self.nodes[owner]:
             raise ValueError(f'{owner} unknown form {fid}')
         return actual
@@ -146,7 +156,7 @@ class Forest:
                 raise ValueError(f'Duplicate {op} for {fid}')
             seen.add((op, fid))
             node = nodes[fid]
-            if not (op == 'rename_forms' and node.get('provisional')):
+            if not self.turn.direct and not (op == 'rename_forms' and node.get('provisional')):
                 if not self.turn.cited(change.get('anchor'), change.get('quote')):
                     raise ValueError(f'{op} needs exact evidence in this batch')
             if op == 'rename_forms':
@@ -300,6 +310,8 @@ def apply_history(changes, results, profiles):
     """Called only after turn two. Update all history before the single atomic checkpoint write."""
     for change in changes:
         owner = name_key(change['name'])
+        if owner not in profiles:
+            continue  # A new tree has no earlier records to update.
         profile = profiles[owner]
         if 'original_id' in change:
             for item in profile.get('original_clothes', []):
@@ -328,6 +340,8 @@ def apply_history(changes, results, profiles):
                 body = design.get('body_reference')
                 if body and name_key(body['name']) == owner and matches(body['form']):
                     body.update(form=ref, form_id=change['id'])
+        if profile.get('last_form_id') in change.get('merged_ids', ()):
+            profile['last_form_id'] = change['id']
         if 'appearance_versions' in profile:
             profile['appearance_versions'] = list(dict.fromkeys(
                 ref if matches(v) else v for v in profile['appearance_versions']))
@@ -339,12 +353,16 @@ def apply_history(changes, results, profiles):
                 if name_key(design['name']) == owner:
                     if matches(design['form']):
                         design.pop('parent', None)
+                        design.pop('body_reference', None)
                         design.update(change)
                     elif matches(design.get('parent', '')):
                         design.update(parent=ref, parent_id=change['id'])
                 body = design.get('body_reference')
                 if body and name_key(body['name']) == owner and matches(body['form']):
                     body.update(form=ref, form_id=change['id'])
+            for state in result.get('last_forms', ()):
+                if name_key(state['name']) == owner and state['last_form_id'] in change.get('merged_ids', []):
+                    state['last_form_id'] = change['id']
             for span in result.get('form_ranges', []):
                 if name_key(span['name']) == owner and matches(span['form']):
                     span['form'] = ref

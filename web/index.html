@@ -84,7 +84,7 @@
       </select></label>
       <div class="option-with-hint" data-analysis-only>
         <label class="plot-replacement"><input name="allow_appearance_versions" type="checkbox" checked aria-describedby="appearance-versions-help">允许角色拥有多种形态</label>
-        <p id="appearance-versions-help" class="hint">例如幼年、青年、人形态、龙形态。</p>
+        <p id="appearance-versions-help" class="hint">例如幼年、青年、人形态、龙形态。开启后按幕绑定形态，分析完成后不支持手动补提取缺幕。</p>
       </div>
       <label class="plot-replacement"><input name="replace_plot_clothing" type="checkbox" checked> 自动用剧情道具替换冲突服装</label>
       <label class="plot-replacement"><input name="allow_model_clothing_exclusion" type="checkbox" checked> 允许模型排除服装</label>
@@ -227,7 +227,7 @@
           </div>
           <div class="option-with-hint">
             <label class="plot-replacement"><input name="allow_empty_scenes" type="checkbox" checked aria-describedby="allow-empty-scenes-help">允许 AI 留空场景</label>
-            <p id="allow-empty-scenes-help" class="hint">AI 明确声明留空的名额会从目标中扣除。未声明或声明无效的缺额会在角色卡页面显示，可手动补提取。</p>
+            <p id="allow-empty-scenes-help" class="hint">AI 明确声明留空的名额会从目标中扣除。未声明或声明无效的缺额会在角色卡页面显示，仅单形态项目可手动补提取。</p>
           </div>
           <label>每幕生成几张候选<input name="candidate_count" type="number" min="1" max="20" value="1" required></label>
           <div id="initial-prompt-fields" class="prompt-fields"></div>

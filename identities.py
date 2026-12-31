@@ -76,7 +76,7 @@ def apply_character_names(result, renames):
             row['name'] = pair['new']
             row['aliases'] = list(dict.fromkeys(a for a in [*row.get('aliases', ()), pair['old']]
                                                 if name_key(a) != name_key(pair['new'])))
-    for field in ('form_designs', 'form_ranges', 'form_updates', 'form_events'):
+    for field in ('form_designs', 'form_ranges', 'form_updates', 'form_events', 'last_forms'):
         for row in result.get(field, ()):
             for item in (row, row.get('body_reference')):
                 if item and item.get('name') and name_key(item['name']) in changes:
@@ -137,6 +137,10 @@ def add_profiles(profiles, result, positions):
             profile.setdefault('form_designs', {}).update(row['known_designs'])
         if row.get('unavailable_form_ids'):
             profile['unavailable_form_ids'] = row['unavailable_form_ids']
+    for state in result.get('last_forms', ()):
+        profile = profiles.get(name_key(state['name']))
+        if profile:
+            profile['last_form_id'] = state['last_form_id']
     for owner, pair in result.get('character_renames', {}).items():
         profile = profiles.get(name_key(pair['new']))
         if profile:
@@ -430,6 +434,7 @@ def resolve(book, scenes, results, api, *, allow_appearance_versions=True, known
     events, batch_ids = [], {}
     interval_anchors = set()
     released_anchors = set()
+    direct_anchors = set()
     seen_anchors = set()
     for batch, result in results.items() if allow_appearance_versions else ():
         for event in result.get('form_events', ()):
@@ -440,7 +445,9 @@ def resolve(book, scenes, results, api, *, allow_appearance_versions=True, known
         anchors = [scene['anchor'] for scene in result.get('scenes', ()) if scene['anchor'] not in seen_anchors]
         batch_ids.update(dict.fromkeys(anchors, batch))
         seen_anchors.update(anchors)
-        if result.get('released_single'):
+        if 'last_forms' in result:
+            direct_anchors.update(anchors)
+        elif result.get('released_single'):
             released_anchors.update(anchors)
         elif result.get('interval_analysis'):
             interval_anchors.update(anchors)
@@ -545,13 +552,14 @@ def resolve(book, scenes, results, api, *, allow_appearance_versions=True, known
                 else:
                     samples[-1] = sample
     for key, label, design in designs:
-        version = final.get(key, {}).get('observed_versions', {}).get(label)
-        if version:
+        if key in final:
+            version = final[key].setdefault('observed_versions', {}).setdefault(
+                label, dict(name=design.get('label', label), evidence=[]))
             version.setdefault('design', {}).update(design)
     for result in results.values():
         if not result.get('tree_analysis'):
             continue
-        for span in result['form_ranges']:
+        for span in result.get('form_ranges', ()):
             source = register(span['name'], span['from'])
             target = representative(matches.get(source, source), confirmed)
             if target in final:
@@ -599,6 +607,8 @@ def resolve(book, scenes, results, api, *, allow_appearance_versions=True, known
                 for body in bodies:
                     ref = name_key(body['name'])
                     option = catalog.setdefault(ref, {'name': body['name'], 'evidence': []})
+                    if not body.get('quote'):
+                        continue
                     sample = dict(anchor=body['anchor'], quote=body['quote'], description='')
                     if len(option['evidence']) < 4 and sample not in option['evidence']:
                         option['evidence'].append(sample)
@@ -613,7 +623,8 @@ def resolve(book, scenes, results, api, *, allow_appearance_versions=True, known
             bind_interval_forms(book, api, current, final, positions, scene_ranges,
                                 progress=form_progress, **scheduling)
         # Only replay events for illustrations from a pre-interval checkpoint.
-        legacy = [s for s in scenes if s['anchor'] not in interval_anchors and s['anchor'] not in released_anchors]
+        legacy = [s for s in scenes if s['anchor'] not in interval_anchors and s['anchor'] not in released_anchors
+                  and s['anchor'] not in direct_anchors]
         if legacy:
             cases = form_timeline.transition_cases(legacy, events, positions)
             if cases:

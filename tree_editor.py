@@ -3,7 +3,6 @@ from copy import deepcopy
 from dataclasses import dataclass
 from hashlib import sha256
 import json
-import re
 from time import monotonic
 from uuid import uuid4
 
@@ -27,33 +26,6 @@ class Draft:
 # Accessed under app.LOCK. No model credentials, image data or other characters' drafts.
 _drafts = {}
 _BINDINGS = ('analyzed_form_id', 'replacement_form_id', 'manual_form_id')
-
-
-def _position(anchor):
-    match = re.fullmatch(r'c(\d+)p(\d+)', anchor or '')
-    return tuple(map(int, match.groups())) if match else None
-
-
-def _interval(node, anchor):
-    pos = _position(anchor)
-    if pos:
-        for row in node.get('intervals', []):
-            start, end = _position(row.get('from')), _position(row.get('through'))
-            if start and end and start <= pos <= end:
-                return row.get('interval_id')
-
-
-def _interval_labels(node):
-    limits = {}
-    for row in node.get('intervals', []):
-        identity = row.get('interval_id')
-        if identity:
-            for field in ('from', 'through'):
-                anchor = row.get(field)
-                pos = _position(anchor)
-                if pos:
-                    limits.setdefault(identity, {})[pos] = anchor
-    return {k: f'{anchors[min(anchors)]} – {anchors[max(anchors)]}' for k, anchors in limits.items()}
 
 
 def _slots(scenes):
@@ -267,7 +239,6 @@ def _plan(card, tree, scenes, op):
         focus = plan.default_target or node.get('parent_id') or after.default
     if not op.get('preview'):
         return after, result, focus
-    ranges = _interval_labels(forms[fid]) if op['action'] == 'delete' else {}
     rows = []
     for scene in scenes:
         for slot in scene['slots']:
@@ -275,11 +246,8 @@ def _plan(card, tree, scenes, op):
             if ref not in targets and ref not in invalid:
                 continue
             current = _current(slot)
-            interval = (_interval(forms[fid], scene['anchor']) if ranges and
-                        tree_scenes.base_form(slot) == fid else None)
             rows.append(dict(scene=ref[0], slot=ref[1], title=scene['title'], chapter=scene['chapter'],
-                             anchor=scene['anchor'], active=scene['active'], interval=interval,
-                             interval_label=ranges.get(interval),
+                             anchor=scene['anchor'], active=scene['active'],
                              source=forms[current]['name'], hidden=current != fid and op['action'] == 'delete',
                              target=None if ref in pending else targets.get(ref, current),
                              assign=ref in targets, invalid=ref in invalid))

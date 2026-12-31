@@ -1831,8 +1831,9 @@ function drawScenePlan(state) {
   const rows = state.scene_exceptions || [];
   const skipped = rows.reduce((sum, row) => sum + row.skipped, 0);
   const missing = rows.reduce((sum, row) => sum + row.missing, 0);
-  $('card-form').hidden = !state.scenes.length && !missing;
-  $('supplement-scenes').hidden = !missing;
+  const canSupplement = missing && state.allow_supplement;
+  $('card-form').hidden = !state.scenes.length && !canSupplement;
+  $('supplement-scenes').hidden = !canSupplement;
   const result = state.supplement_result;
   const feedback = $('supplement-feedback');
   feedback.textContent = result ? `补提取完成 · 新增 ${result.added} 幕 · AI 留空 ${result.skipped} 幕` : '';
@@ -1866,7 +1867,7 @@ function drawCardReview(state) {
   if (allowRedraw) message += '改卡后会重绘受影响的幕，旧图保留供对照。';
   drawScenePlan(state);
   if (!state.scenes.length && !editingCards) {
-    message = state.scene_exceptions?.some(row => row.missing)
+    message = state.allow_supplement && state.scene_exceptions?.some(row => row.missing)
       ? '暂未选中场景。可以点击「补提取缺幕」继续选幕。'
       : '没有可绘制的场景。可以调整选幕要求后重新分析。';
   }

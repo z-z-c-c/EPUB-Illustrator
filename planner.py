@@ -7,6 +7,7 @@ from collections import Counter, defaultdict
 
 import form_inheritance
 import novel_analysis
+import direct_forms
 import tree_cards
 import wardrobe
 from form_timeline import ACTIONS, NEEDS_FORM
@@ -15,7 +16,13 @@ from providers import JSON_INSTRUCTION, prompt_text
 
 
 # Changing the wire format must invalidate incomplete requests, not completed scopes.
-ANALYSIS_VERSION = 8
+ANALYSIS_VERSION = 9
+TWO_TURN = (8, 9)
+
+
+def direct_bindings(payload):
+    return payload.get('analysis_version') == 9 and payload['scene_request'].get('appearance_versions', False)
+
 
 DEFAULT_GUIDE = (
     'Describe visible subjects, action, camera, lighting and setting. '
@@ -186,20 +193,26 @@ def scene_instructions(payload):
              + SCENE_GUIDANCE.format(scope='in this batch, including another chapter if continuity is clear')
              + SCENE_EXAMPLE.rstrip(',').replace('"character"', '"C1"') + '}. ')
     if payload['scene_request'].get('appearance_versions'):
-        rules += novel_analysis.SCENE_FORMS
+        rules += direct_forms.SCENE_FORMS if direct_bindings(payload) else novel_analysis.SCENE_FORMS
     return rules
 
 
 def extraction_instructions(payload):
-    if payload.get('analysis_version') == ANALYSIS_VERSION:
-        rules = (novel_analysis.CANDIDATES
+    if payload.get('analysis_version') in TWO_TURN:
+        candidates = novel_analysis.CANDIDATES
+        if direct_bindings(payload):
+            candidates = candidates.replace(novel_analysis.CANDIDATE_SCOPE, direct_forms.SCOPE)
+        rules = (candidates
                  + CLOTHING_RULES.replace('Keep the same name and identity kind. ', '')
                  + EXTRACTION_ADDENDUM.replace('both cast and observations', 'observations')
                  + QUOTA_RULES.replace('A group with a zero target can still contribute observations.',
                                        'Do not select candidates for groups with zero target.')
                               .replace('Use the same names across chapters and return', 'Return'))
         shape = {'scene_candidates': [{'anchor': 'id', 'moment': 'main visual idea'}], 'observations': []}
-        if payload['scene_request'].get('appearance_versions'):
+        if direct_bindings(payload):
+            rules += direct_forms.FORMS
+            shape['characters'] = []
+        elif payload['scene_request'].get('appearance_versions'):
             rules += novel_analysis.FORMS
             if any(item.get('id') for item in payload.get('prior_characters', ())):
                 rules += novel_analysis.INCREMENTAL
@@ -231,7 +244,7 @@ def quota_instructions(payload, rules):
         targets = {ch['scene_group']: ch['group_target'] for ch in payload.get('chapters', ())
                    if 'scene_group' in ch and 'group_target' in ch}
         total = sum(targets.values())
-    if payload.get('analysis_version') == ANALYSIS_VERSION:
+    if payload.get('analysis_version') in TWO_TURN:
         return (rules + f' Account for {total} slots total. Never return more than {total} scenes. '
                 'Use distinct available anchors. If slots exceed available anchors, use only available anchors.')
     return rules + f' This batch requires {total} NEW scenes in total. Never return more than {total} scenes.'
@@ -331,14 +344,14 @@ def analysis_budget(settings):
 
 def analysis_input_budget(payload, settings):
     ratio, budget = analysis_budget(settings)
-    if payload.get('analysis_version') == ANALYSIS_VERSION:
+    if payload.get('analysis_version') in TWO_TURN:
         # The second turn includes the candidates and roster alongside the original text.
         budget = min(budget, settings.get('context_window', DEFAULT_CONTEXT_WINDOW) * 3 // 4)
     return ratio, budget
 
 
 def request_tokens(payload, ratio, instructions):
-    if payload.get('analysis_version') == ANALYSIS_VERSION:
+    if payload.get('analysis_version') in TWO_TURN:
         instructions = instructions + scene_instructions(payload)
     # Version 3 included 576 ASCII tokens of retired event instructions. Match
     # historical batch boundaries without retaining or sending those instructions.
@@ -401,13 +414,18 @@ def with_character_profiles(payload, profiles, settings, *, prior_forms=None, fo
     if not profiles:
         return payload
     ratio, budget = analysis_input_budget(payload, settings)
-    available = min(profile_reserve(payload, budget), budget - request_tokens(
-        payload, ratio, extraction_instructions(payload)))
+    space = budget - request_tokens(payload, ratio, extraction_instructions(payload))
+    available = min(profile_reserve(payload, budget), space)
     roster = []
-    incremental = (payload.get('analysis_version') == ANALYSIS_VERSION
+    incremental = (payload.get('analysis_version') in TWO_TURN
                    and payload['scene_request'].get('appearance_versions'))
     prefix = estimate_tokens(json.dumps({'prior_characters': []}), ratio)
     separator = estimate_tokens(', ', ratio)
+    if direct_bindings(payload):
+        # Use spare space in a short batch before dropping relevant complete trees.
+        return direct_forms.roster(payload, profiles, space - prefix,
+                                   lambda row: estimate_tokens(json.dumps(row, ensure_ascii=False), ratio) + separator,
+                                   prior_forms)
     used = prefix
     instructions = estimate_tokens(novel_analysis.INCREMENTAL, ratio) if incremental else 0
     persistent = {name_key(p['name']): p['persistent_id'] for p in profiles if p.get('persistent_id')}
@@ -419,7 +437,7 @@ def with_character_profiles(payload, profiles, settings, *, prior_forms=None, fo
         key = name_key(profile['name'])
         named = profile['identity_kind'] == 'named'
         prior = (prior_forms or {}).get(key) if named else None
-        if prior and payload.get('analysis_version') == ANALYSIS_VERSION:
+        if prior and payload.get('analysis_version') in TWO_TURN:
             # Older checkpoints can have a restoration stack. Only carry the visible form.
             prior = {k: v for k, v in prior.items() if k in ('name', 'id', 'label', 'anchor', 'quote', 'at_boundary')}
         history = (form_history or {}).get(key) if named else None
@@ -464,7 +482,7 @@ def with_character_profiles(payload, profiles, settings, *, prior_forms=None, fo
 
 
 def profile_reserve(payload, budget):
-    return max(PROFILE_TOKEN_LIMIT, budget // 10) if payload.get('analysis_version') == ANALYSIS_VERSION else PROFILE_TOKEN_LIMIT
+    return max(PROFILE_TOKEN_LIMIT, budget // 10) if payload.get('analysis_version') in TWO_TURN else PROFILE_TOKEN_LIMIT
 
 
 def analysis_batches(book, settings, remaining=None, *, supplement=None, allocated=None, covered_anchors=(),
@@ -512,6 +530,9 @@ def analysis_batches(book, settings, remaining=None, *, supplement=None, allocat
                'analysis_version': 3 if legacy_protocol or previous_layout or not limit_scenes else ANALYSIS_VERSION}
     if supplement is not None:
         payload['supplement'] = True
+        if direct_bindings(payload):
+            # Only a pre-upgrade, already running supplement may reach this path.
+            payload['analysis_version'] = 8
     limit = settings.get('analysis_batch_scene_limit', DEFAULT_ANALYSIS_BATCH_SCENE_LIMIT)
     if limit_scenes and not previous_layout:
         return pack_analysis_by_chapter(payload, settings, limit)
@@ -1028,7 +1049,8 @@ def extract(api, payload, *, batch_number=None, batch_total=None, settings=None,
                 if versions:
                     scene['cast_versions'] = versions
             if versions_enabled:
-                bodies = simultaneous_forms(row, cast, passages, chapter_by_anchor)
+                bodies = (row.get('simultaneous_forms') if 'last_forms' in value
+                          else simultaneous_forms(row, cast, passages, chapter_by_anchor))
                 if bodies:
                     scene['simultaneous_forms'] = bodies
             scenes.append(scene)
@@ -1047,7 +1069,7 @@ def extract(api, payload, *, batch_number=None, batch_total=None, settings=None,
                 quote = quote.strip() if isinstance(quote, str) else ''
                 appearance = str(row.get('appearance') or '')
                 if not (versions_enabled and row.get('appearance_version')
-                        and payload.get('analysis_version') == ANALYSIS_VERSION):
+                        and payload.get('analysis_version') in TWO_TURN):
                     appearance = appearance[:450]
                 observations.append({'name': name, 'anchor': row['anchor'],
                                      'appearance': appearance,
@@ -1061,6 +1083,8 @@ def extract(api, payload, *, batch_number=None, batch_total=None, settings=None,
                     observations[-1]['identity_quote'] = quote
                 if versions_enabled:
                     original = observations[-1]
+                    if direct_bindings(payload) and row.get('form_ref'):
+                        original['appearance_version'] = dict(name=row['form_ref'], quote='')
                     for form in observation_forms({**row, 'name': name}, passages, chapter_by_anchor):
                         source = form.pop('anchor')
                         if source == original['anchor'] and 'appearance_version' not in original:
@@ -1068,26 +1092,29 @@ def extract(api, payload, *, batch_number=None, batch_total=None, settings=None,
                         else:
                             observations.append(dict(name=name, anchor=source, identity_kind=kind, aliases=[],
                                                      appearance='', clothes=[], appearance_version=form))
-        if payload.get('analysis_version') == ANALYSIS_VERSION:
+        if payload.get('analysis_version') in TWO_TURN:
             for row in value.get('earlier_observations', ()):
                 observations.append({**row, 'clothes': wardrobe.original_items(row['clothes'], row['anchor'])})
         result = {'scenes': scenes, 'observations': observations,
                   'skipped_scenes': validated_skips(payload, scenes, value.get('skipped_scenes')),
                   'supplement': payload.get('supplement', False), 'quota_allocated': True,
                   'clothes_analyzed': True, 'profiles_analyzed': True}
-        if payload.get('analysis_version') == ANALYSIS_VERSION and value.get('identity_scopes'):
+        if payload.get('analysis_version') in TWO_TURN and value.get('identity_scopes'):
             result['identity_scopes'] = value['identity_scopes']
-        if versions_enabled and 'form_designs' in value and payload.get('analysis_version') == ANALYSIS_VERSION:
-            local = {row['name'] for row in observations if row['identity_kind'] != 'named'}
-            result['interval_analysis'] = True
+        if versions_enabled and 'form_designs' in value and payload.get('analysis_version') in TWO_TURN:
             result['tree_analysis'] = True
-            result['form_ranges'] = [
-                {**row, 'named': row['name'] not in local
-                 and name_key(row['name']) not in PRONOUNS}
-                for row in value['form_ranges']]
-            for span in result['form_ranges']:
-                if span['from'] in offsets:
-                    span['from_offset'] = offsets[span['from']]
+            if direct_bindings(payload):
+                result['last_forms'] = value['last_forms']
+            else:
+                local = {row['name'] for row in observations if row['identity_kind'] != 'named'}
+                result['interval_analysis'] = True
+                result['form_ranges'] = [
+                    {**row, 'named': row['name'] not in local
+                     and name_key(row['name']) not in PRONOUNS}
+                    for row in value['form_ranges']]
+                for span in result['form_ranges']:
+                    if span['from'] in offsets:
+                        span['from_offset'] = offsets[span['from']]
             result['form_designs'] = value['form_designs']
             if value.get('form_updates'):
                 result['form_updates'] = value['form_updates']
@@ -1114,7 +1141,7 @@ def extract(api, payload, *, batch_number=None, batch_total=None, settings=None,
                if key not in ('target', 'chapter_count', 'chapters_per_group')}
     request['batch_target'] = diagnostic['scene_target']
     outgoing = {**payload, 'scene_request': request}
-    if payload.get('analysis_version') == ANALYSIS_VERSION:
+    if payload.get('analysis_version') in TWO_TURN:
         settings = settings or {}
         ratio, _ = analysis_budget(settings)
 
@@ -1122,7 +1149,8 @@ def extract(api, payload, *, batch_number=None, batch_total=None, settings=None,
             selected = limit_batch_scenes(candidates, group_by_anchor, limits)
             return selected, validated_skips(payload, selected, skips)
 
-        turn = novel_analysis.CandidateAnalysis(
+        analysis = direct_forms.DirectAnalysis if direct_bindings(payload) else novel_analysis.CandidateAnalysis
+        turn = analysis(
             outgoing, scene_instructions(outgoing), passages, chapter_by_anchor, filter_candidates=filter_candidates,
             token_count=lambda text: estimate_tokens(text, ratio),
             window=settings.get('context_window', DEFAULT_CONTEXT_WINDOW), **turn_options)

@@ -179,6 +179,7 @@ class IdentityAuditTests(unittest.TestCase):
         self.assertNotIn('cast_form_pending', scenes[1])
         self.assertNotIn('cast_versions', scenes[1])
 
+    @patch.object(planner, "ANALYSIS_VERSION", 8)
     def test_form_continuity_resumes_across_batches_and_does_not_spread_a_flashback(self):
         chapters = [
             ('少年赫宇坐在台阶上。', '他拆开信封。'),

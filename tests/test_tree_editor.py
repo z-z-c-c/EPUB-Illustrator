@@ -89,8 +89,8 @@ class TreeEditorTests(unittest.TestCase):
         self.view = tree_editor.describe(self.state, 'C')
         self.send('add', name='另一分支')
         plan = self.send('delete', preview=True)
-        self.assertEqual(plan['rows'][0]['interval_label'], 'c1p1 – c1p3')
-        self.assertEqual([r['interval'] for r in plan['rows']], ['R1'] * 3 + ['R2'] * 2 + [None])
+        self.assertEqual(len(plan['rows']), 6)
+        self.assertTrue(all('interval' not in r and 'interval_label' not in r for r in plan['rows']))
         with self.assertRaises(ValueError):
             self.send('delete')
         self.send('delete', assignments=[[r['scene'], r['slot'], 'F1'] for r in plan['rows']])

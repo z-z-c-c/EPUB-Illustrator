@@ -68,8 +68,8 @@ class TreeScenesTests(TestCase):
         app.set_scene_versions(self.state, self.scene, {'C': ''})
         self.assertEqual(self.scene['cast_versions']['C @2'], 'dragon')
 
-    def test_four_assignment_modes_reach_candidates(self):
-        for mode in ('all', 'chapter', 'interval', 'each'):
+    def test_three_assignment_modes_reach_candidates(self):
+        for mode in ('all', 'chapter', 'each'):
             with self.subTest(mode=mode):
                 state = fixture()
                 scenes = state['scenes'] = [dict(deepcopy(self.scene), id=str(i), chapter=chapter - 1,
@@ -79,11 +79,10 @@ class TreeScenesTests(TestCase):
                 preview = tree_editor.request(state, dict(character='C', stamp=view['stamp'], draft=None,
                                               op=dict(id='F2', action='delete', preview=True)))
                 rows = preview['rows']
-                self.assertEqual([r['interval'] for r in rows], ['R1'] * 3 + ['R2'] * 2 + [None])
+                self.assertTrue(all('interval' not in row for row in rows))
                 assignments = []
                 for i, row in enumerate(rows):
-                    root = dict(all=True, chapter=row['chapter'] == 1, interval=row['interval'] == 'R2',
-                                each=i % 2 == 0)[mode]
+                    root = dict(all=True, chapter=row['chapter'] == 1, each=i % 2 == 0)[mode]
                     assignments.append([row['scene'], row['slot'], 'F1' if root else 'F3'])
                 edits = change(state, id='F2', action='delete', assignments=assignments)
                 self.handler.edit_cards(state, edits)
@@ -272,7 +271,7 @@ class TreeScenesTests(TestCase):
                                    op=dict(action='delete', id='F2', preview=True)))
         row, = [r for r in plan['rows'] if r['assign']]
         self.assertTrue(row['hidden'])
-        self.assertEqual(row['interval'], 'R1')
+        self.assertNotIn('interval', row)
         chosen = change(self.state, action='delete', id='F2', assignments=[['S', 'C', 'F1']])
         self.handler.edit_cards(self.state, chosen)
         app.set_scene_versions(self.state, self.scene, {'C': None})

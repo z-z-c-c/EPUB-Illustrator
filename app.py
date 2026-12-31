@@ -421,6 +421,8 @@ def migrate_analysis_scopes(folder, state, book, cached, remaining, supplement):
         requests = project_upgrade.release_batches(book, state['settings'], remaining)
     for payload in requests:
         row = cached.get(analysis_checkpoint_key(payload, attempt))
+        if row is None and payload.get('analysis_version') == 9:
+            row = cached.get(analysis_checkpoint_key(dict(payload, analysis_version=8), attempt))
         if row is not None and 'analysis_scope' not in row:
             scope = analysis_scope(payload, attempt)
             if any(first < offset + length and offset < last for anchor, offset, length in scope['spans']
@@ -590,12 +592,14 @@ def extract_book(folder, state, book, api, stop, *, supplement=None, known_obser
     def record_profiles(result):
         if supplement is None:
             novel_analysis.upgrade_saved_designs(result)
-        if result.get('tree_analysis'):
+        if result.get('tree_analysis') and 'last_forms' not in result:
             first_span = result['analysis_scope']['spans'][0]
             for span in result['form_ranges']:
                 span.setdefault('interval_id', novel_analysis.stable_id(
                     'R', attempt, first_span, span['name'], span['from'], span.get('from_offset', 0)))
         identities.add_profiles(profiles, result, positions)
+        if 'last_forms' in result:
+            return
         boundary = boundary_forms(result, positions)
         if boundary is None:
             return
@@ -633,6 +637,12 @@ def extract_book(folder, state, book, api, stop, *, supplement=None, known_obser
                         row['end_before_offset'] = offset
             open_batches[point] = pending
             boundaries[point] = {**absent, **legacy_forms}, {}
+            for name, profile in profiles.items():
+                state_at_end = boundaries[point][0].get(name, {})
+                if state_at_end.get('id'):
+                    profile['last_form_id'] = state_at_end['id']
+                else:
+                    profile.pop('last_form_id', None)
             return
         # Older checkpoints encoded changes as actions.
         for event in result.get('form_events', ()):
@@ -686,9 +696,11 @@ def extract_book(folder, state, book, api, stop, *, supplement=None, known_obser
                 previous = (anchor, offset) if offset else preceding.get(anchor)
                 prior, _ = boundaries.get(previous, ({}, {}))
                 active = {name for name, form in prior.items() if form.get('at_boundary')}
+                if planner.direct_bindings(payload):
+                    active.update(k for k, p in profiles.items() if p.get('last_form_id'))
                 roster = identities.relevant_profiles(profiles, payload, active) if profiles else []
                 history = {}
-                if settings.get('allow_appearance_versions'):
+                if settings.get('allow_appearance_versions') and not planner.direct_bindings(payload):
                     for profile in roster:
                         name = identities.name_key(profile['name'])
                         current = prior.get(name, {}).get('name', '')
@@ -870,6 +882,10 @@ def collect_character_cards(folder, state, api, stop, evidence, *, supplement=Fa
 def missing_scene_counts(state):
     active = Counter(scene['group'] for scene in state['scenes'] if scene['active'])
     return {g['id']: g['target'] - active[g['id']] for g in state.get('groups', []) if g['target'] > active[g['id']]}
+
+
+def allow_supplement(state):
+    return not state['settings'].get('allow_appearance_versions', True)
 
 
 def supplement_requests(state, book):
@@ -1270,8 +1286,9 @@ def bind_simultaneous_forms(scene, cards):
         if key in resolved:
             version, body = next(resolved[key])
             scene.setdefault('cast_versions', {})[slot] = version
-            scene.setdefault('cast_form_evidence', {})[slot] = {
-                'source': 'simultaneous', 'anchor': body['anchor'], 'quote': body['quote']}
+            if body.get('quote'):
+                scene.setdefault('cast_form_evidence', {})[slot] = {
+                    'source': 'simultaneous', 'anchor': body['anchor'], 'quote': body['quote']}
     return True
 
 
@@ -2708,6 +2725,7 @@ def details(folder, state, review_query=None):
               'card_order': card_order, 'scenes': [],
               'wardrobe_groups': wardrobe.DEFAULT_GROUPS, 'last_redraw': last_redraw}
     output['hq_warning'] = state.get('hq_warning', '')
+    output['allow_supplement'] = allow_supplement(state)
     output['supplement_result'] = state.get('supplement_result')
     output['settings_source'] = state.get('settings_source', 'initial')
     output['scene_logs'] = diagnostic_files(folder)
@@ -2978,6 +2996,8 @@ class Handler(BaseHTTPRequestHandler):
                         warning = '任务已启动，但无法保存下次导入的设置，请检查数据目录。'
                     return self.json_reply({**summary(state), 'defaults_warning': warning})
                 elif action == 'supplement':
+                    if not allow_supplement(state):
+                        raise ValueError('多形态项目不支持补提取缺幕。')
                     if state['status'] != 'review_cards' or not missing_scene_counts(state):
                         raise ValueError('只有分析完成且仍有缺幕时才能补提取。')
                     self.edit_cards(state, body.get('cards', {}))

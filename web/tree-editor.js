@@ -87,7 +87,7 @@ function treePlanDialog(plan, restore, submit) {
   confirm.classList.add('primary');
   const mode = element('select');
   mode.setAttribute('aria-label', '分配方式');
-  for (const [id, name] of [['all', '统一分配'], ['chapter', '按章节'], ['interval', '按原时间区间'], ['each', '逐幕分配']]) {
+  for (const [id, name] of [['all', '统一分配'], ['chapter', '按章节'], ['each', '逐幕分配']]) {
     mode.append(new Option(name, id));
   }
   function summary() {
@@ -101,7 +101,7 @@ function treePlanDialog(plan, restore, submit) {
     list.replaceChildren();
     const groups = new Map();
     rows.forEach((row, i) => {
-      const id = {all: 'all', chapter: row.chapter, interval: row.interval, each: i}[mode.value];
+      const id = {all: 'all', chapter: row.chapter, each: i}[mode.value];
       if (!groups.has(id)) groups.set(id, []);
       groups.get(id).push(i);
     });
@@ -110,7 +110,6 @@ function treePlanDialog(plan, restore, submit) {
       const item = element('div', undefined, 'tree-assignment');
       const details = element('details');
       const label = {all: '全部出场', chapter: '第 ' + id + ' 章',
-        interval: first.interval_label || '其他出场',
         each: '第 ' + first.chapter + ' 章 · ' + first.title + ' · ' + first.slot}[mode.value];
       details.append(element('summary', label + (indexes.length > 1 ? '（' + indexes.length + ' 个位置）' : '')));
       for (const i of indexes) {

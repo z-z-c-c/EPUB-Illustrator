@@ -41,7 +41,10 @@ def profile(traits, eyes='brown eyes', **fields):
 
 
 class TwoTurnAnalysis(unittest.TestCase):
+    """Replay the v8 interval wire format, including checkpoints and correction turns."""
+
     def setUp(self):
+        self.enterContext(patch.object(planner, 'ANALYSIS_VERSION', 8))
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.folder = Path(temp.name)

@@ -165,7 +165,14 @@ def build(character, entry, reply, parse_profile):
             forms[fid].setdefault('intervals', []).append(deepcopy(span))
     if not existing and 'original_clothes' in entry:
         card['original_clothes'] = []
-    add_originals(card, data, entry.get('original_clothes', []))
+    originals = entry.get('original_clothes', [])
+    if len(forms) > 1:
+        # Keep ambiguous items as evidence without putting them into an arbitrary wardrobe.
+        unassigned = [item for item in originals if not item.get('form_id')]
+        if unassigned:
+            card.setdefault('unassigned_originals', []).extend(unassigned)
+        originals = [item for item in originals if item.get('form_id')]
+    add_originals(card, data, originals)
     card['form_tree'] = FormTree(data).dump()
     project(card, only=set(by_id) if existing else None)
     return card

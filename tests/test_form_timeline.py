@@ -201,6 +201,7 @@ class FormTimelineTests(unittest.TestCase):
         self.assertEqual(self.reviews, [])
         self.assertEqual(set(self.evidence['阿青']['observed_versions']), {'幼年', '成年', '龙', '银翼'})
 
+    @patch.object(planner, "ANALYSIS_VERSION", 8)
     def test_cross_batch_resume_after_absence_and_recovery(self):
         book = novel(['阿青已经成年', '长出银翼'], ['远方传来风声'], ['穿云而过'], ['双翼消散', '下山'])
         state = {'settings': dict(self.settings, target=1, analysis_batch_scene_limit=1)}
