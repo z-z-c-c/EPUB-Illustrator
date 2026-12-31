@@ -17,7 +17,6 @@ import zipfile
 from collections import Counter, defaultdict
 from contextlib import contextmanager
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
-from http.client import HTTPConnection, HTTPException
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from itertools import chain, islice
 from pathlib import Path
@@ -140,6 +139,9 @@ def read(folder, filename='project.json'):
     with LOCK:
         raw = path.read_bytes()
         state = json.loads(raw)
+        settings = state.get('settings', {})
+        if 'context_split_percent' in settings:
+            settings['context_split_percent'] = planner.split_percent(settings['context_split_percent'])
         if project_upgrade.required(state):
             updated = project_upgrade.convert(state, project_settings(state['settings']))
             project_upgrade.backup(path, raw, atomic)
@@ -214,6 +216,7 @@ def project_settings(value):
     # Older settings store only the exact token count.
     if 'context_window_unit' not in value and type(settings['context_window']) is int:
         settings['context_window_unit'] = 'K' if settings['context_window'] < 1_000_000 else 'M'
+    settings['context_split_percent'] = planner.split_percent(settings['context_split_percent'])
     settings['prompt_format'] = planner.prompt_style(settings['prompt_format'])
     settings['prompt_concurrency_mode'] = prompt_concurrency_mode(value)
     return settings
@@ -306,9 +309,6 @@ def clean_settings(value):
     ratio = settings['tokens_per_han_char']
     if type(ratio) not in (int, float) or ratio <= 0 or (type(ratio) is float and not math.isfinite(ratio)):
         raise ValueError('每个汉字的估算 token 数须填写大于零的数字。')
-    split_percent = settings['context_split_percent']
-    if type(split_percent) is not int or not 1 <= split_percent <= 100:
-        raise ValueError('分析分割阈值须填写 1～100 的整数百分比。')
     settings['workflow'] = ComfyAPI(settings).workflow
     for field in ('guide', 'workflow'):
         settings[field + '_name'] = upload_name(settings[field + '_name']) if settings[field] else ''
@@ -418,7 +418,9 @@ def migrate_analysis_scopes(folder, state, book, cached, remaining, supplement):
     requests = chain.from_iterable(analysis_requests(book, state['settings'], previous_remaining, supplement, **layout)
                                    for layout in layouts)
     if released and supplement is None:
-        requests = project_upgrade.release_batches(book, state['settings'], remaining)
+        backup = folder / 'project.before-form-tree.json'
+        original = read(folder, backup.name)['settings'] if backup.exists() else state['settings']
+        requests = project_upgrade.release_batches(book, original, remaining)
     for payload in requests:
         row = cached.get(analysis_checkpoint_key(payload, attempt))
         if row is None and payload.get('analysis_version') == 9:
@@ -708,7 +710,7 @@ def extract_book(folder, state, book, api, stop, *, supplement=None, known_obser
                                    if label != identities.name_key(current)
                                    and positions[row['anchor']] < positions[anchor]]
                         if earlier:
-                            history[name] = sorted(earlier, key=lambda row: positions[row['anchor']], reverse=True)[:2]
+                            history[name] = sorted(earlier, key=lambda row: positions[row['anchor']], reverse=True)
                 request = planner.with_character_profiles(payload, roster, settings, prior_forms=prior,
                                                           form_history=history)
                 catalog = {key: item['form_designs'] for key, item in profiles.items()
@@ -2755,14 +2757,9 @@ def details(folder, state, review_query=None):
     return output
 
 
-def instance_id():
-    return hashlib.sha256(f'{ROOT}\0{DATA}'.encode()).hexdigest()
-
-
 class DesktopServer(ThreadingHTTPServer):
     def __init__(self, *args, **kwargs):
-        self.instance = instance_id()
-        self.tabs = {}
+        self.tabs = set()
         self.deadline = None
         self.active = 0
         self.stopping = False
@@ -2770,20 +2767,19 @@ class DesktopServer(ThreadingHTTPServer):
         super().__init__(*args, **kwargs)
 
     def touch(self, tab, event):
-        now = time.monotonic()
         if event == 'close':
-            self.tabs.pop(tab, None)
+            self.tabs.discard(tab)
+            if not self.tabs:
+                self.deadline = time.monotonic() + 5  # Allow a page reload.
         else:
-            self.tabs[tab] = now + 180
-        self.deadline = now + 5
+            self.tabs.add(tab)
+            self.deadline = None
 
     def service_actions(self):
         if self.keep_alive or self.stopping or self.deadline is None or not LOCK.acquire(False):
             return
         try:
-            now = time.monotonic()
-            self.tabs = {key: expiry for key, expiry in self.tabs.items() if expiry > now}
-            if self.tabs or now < self.deadline or self.active or JOBS or PROJECT_DELETIONS:
+            if self.tabs or time.monotonic() < self.deadline or self.active or JOBS or PROJECT_DELETIONS:
                 return
             self.stopping = True
         finally:
@@ -2860,14 +2856,6 @@ class Handler(BaseHTTPRequestHandler):
             return self.json_reply({'error': '请使用本机地址访问。'}, 403)
         url = urlsplit(self.path)
         path = url.path
-        if path == '/api/instance' and isinstance(self.server, DesktopServer):
-            with LOCK:
-                if self.server.deadline is not None:
-                    self.server.deadline = time.monotonic() + 15
-            return self.json_reply({'instance': self.server.instance})
-        if path == '/' and isinstance(self.server, DesktopServer):
-            with LOCK:
-                self.server.deadline = time.monotonic() + 180
         if path in {'/', '/app.js', '/wardrobe.js', '/tree-editor.js', '/style.css'}:
             return self.file_reply(STATIC / ('index.html' if path == '/' else path[1:]))
         if path == '/api/projects':
@@ -3533,26 +3521,10 @@ class Handler(BaseHTTPRequestHandler):
         start(folder, state, key)
 
 
-def same_instance(port):
-    client = HTTPConnection('127.0.0.1', port, timeout=2)
-    try:
-        client.request('GET', '/api/instance')
-        response = client.getresponse()
-        if response.status != 200:
-            return False
-        data = json.loads(response.read(1024))
-        return isinstance(data, dict) and data.get('instance') == instance_id()
-    except (OSError, HTTPException, ValueError):
-        return False
-    finally:
-        client.close()
-
-
 def serve(server, no_browser):
     url = f'http://127.0.0.1:{server.server_port}'
     print(f'EPUB Illustrator is available at {url}', flush=True)
     if not no_browser:
-        server.deadline = time.monotonic() + 180
         threading.Timer(0.4, webbrowser.open, args=(url,)).start()
     try:
         server.serve_forever()
@@ -3587,9 +3559,5 @@ if __name__ == '__main__':
             server.server_bind()
             server.server_activate()
         except OSError as exc:
-            if same_instance(args.port):
-                if not args.no_browser:
-                    webbrowser.open(f'http://127.0.0.1:{args.port}')
-                raise SystemExit(0)
             raise SystemExit(f'无法监听端口 {args.port}，请检查是否已启动小说插图。{exc}') from exc
         serve(server, args.no_browser)

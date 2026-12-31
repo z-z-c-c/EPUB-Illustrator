@@ -60,6 +60,42 @@ class DirectForms(unittest.TestCase):
             result = run(self.folder, self.state, self.book, self.api, None)
         return result, [call.args[1]['messages'] for call in request.call_args_list]
 
+    def test_split_percentage_and_reserve_are_applied_once(self):
+        for configured, expected in ((-10, 0), (0, 0), (20, 20), (50, 50), (75, 75), (100, 75)):
+            settings = dict(self.settings, context_window=1_000_000, context_split_percent=configured)
+            self.assertEqual(app.project_settings(settings)['context_split_percent'], expected)
+            self.assertEqual(planner.analysis_budget(settings)[1], expected * 10000)
+            self.assertEqual(planner.analysis_input_budget({}, settings)[1], expected * 9000)
+
+    def test_oversized_roster_survives_both_turns(self):
+        self.settings.update(context_window=100_000, context_split_percent=50)
+        self.book['chapters'] = self.book['chapters'][:2]
+        appearance = 'wings ' * 30000 + 'last detail'
+        self.first['forms'][1]['appearance'] = appearance
+        plan, scene = turns(1, self.first, 'A')
+        plan['observations'][0].update(form_id='A', clothes=[dict(group='top', prompt='blue shirt')])
+        results, calls = self.run_book([plan, scene, *turns(2, dict(id=self.owner, name='King'), 'B')])
+        self.assertEqual(len(results), 2)
+        for messages in calls[2:]:
+            prior, = json.loads(messages[1]['content'])['prior_characters']
+            self.assertEqual(prior['forms'][1]['appearance'], appearance)
+            self.assertEqual(prior['original_clothes'][0]['prompt'], 'blue shirt')
+            self.assertEqual(prior['last_form_id'], 'B')
+
+    def test_all_long_observations_reach_card_request(self):
+        self.book['chapters'] = self.book['chapters'][:1]
+        plan, scene = turns(1, self.first, 'A')
+        descriptions = ['x' * 650 + str(i) for i in range(21)]
+        plan['observations'] = [dict(id='C1', name='King', form_id='A', anchor='c1p1',
+                                     appearance=value) for value in descriptions]
+        results, _ = self.run_book([plan, scene])
+        _, shots = planner.select(self.book, results, self.settings)
+        with patch('identities.audit', return_value={}):
+            records = identities.resolve(self.book, shots, results, self.api)
+        request = tree_cards.request(records['king'])
+        for rows in (request['evidence'], request['form_templates']['A']['evidence']):
+            self.assertEqual([row['description'] for row in rows], descriptions)
+
     def test_absence_offscreen_change_resume_and_reveal(self):
         plan, scene = turns(1, self.first, 'A')
         plan['observations'].append(dict(id='C1', name='King', anchor='c1p2', form_id='B', appearance='wings'))

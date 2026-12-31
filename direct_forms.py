@@ -4,7 +4,7 @@ from copy import deepcopy
 
 import analysis_tree
 from form_timeline import name_key
-from novel_analysis import CandidateAnalysis, label, rows, stable_id
+from novel_analysis import CandidateAnalysis, INHERITANCE_RULE, label, rows, stable_id
 
 SCOPE = 'Record people appearing anywhere in the text and body donors.'
 
@@ -21,12 +21,12 @@ appearance has no illustration. A flashback, dream, mirror, projection or passin
 not by itself replace that state. Omit absent people. Omit last_form_id for reference-only donors.
 No dates or time spans. Do not infer recovery from silence, clothing, occlusion or elapsed time.
 
-Use your judgment to revise the whole forest. For new or changed trees return all nodes in forms,
-including old forms. Unchanged trees may omit forms. New ordinary people default to F1.
+Return all forms for new or changed trees, including old forms. Unchanged trees may omit forms. New ordinary people default to F1.
 Keep IDs stable within each person. Change names or parents directly, insert intermediate nodes,
 or make separate roots. Use distinct sibling names. Omission never deletes history. To consolidate
 identical designs list old IDs in merged_ids on the surviving node. Keep coexisting bodies distinct.
 To reassign saved garments list their original_ids on the destination node.
+""" + INHERITANCE_RULE + """
 Inherit by anatomy, age, scale and compatible traits and clothing, never by chronology. Distinguish
 partial and full transformations, marks, eye changes and injury. Keep the original body. A borrowed
 body is a root with body_reference:{"character_id":"C2","form_id":"F1"} pointing to the actual
@@ -50,8 +50,8 @@ Supply form_id on additional observations and garments. To clarify clothing use 
 """
 
 
-def roster(payload, profiles, available, cost, prior_forms):
-    """Prefer complete trees. Drop verbose descriptions before sacrificing any tree nodes."""
+def roster(payload, profiles, prior_forms):
+    """Attach every profile after packing the text, without budgeting its fields."""
     persistent = {name_key(p['name']): p['persistent_id'] for p in profiles if p.get('persistent_id')}
 
     def owner(key):
@@ -84,16 +84,7 @@ def roster(payload, profiles, available, cost, prior_forms):
                 entry['forms'] = forms
             if last:
                 entry['last_form_id'] = last
-        size = cost(entry)
-        if size > available:
-            for node in entry.get('forms', []):
-                node.pop('appearance', None)
-            for field in ('identity_evidence', 'original_clothes', 'custom_clothing_groups'):
-                entry.pop(field, None)
-            size = cost(entry)
-        if size <= available:
-            available -= size
-            result.append(entry)
+        result.append(entry)
     return {**payload, 'prior_characters': result} if result else payload
 
 

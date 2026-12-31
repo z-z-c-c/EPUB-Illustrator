@@ -98,7 +98,10 @@ def backup(path, raw, write):
 def _pack(payload, settings, early=False, profiles=False):
     # Exact released instruction costs, including JSON suffix and framing. No old prompt
     # is sent to a model. Each pair counts ASCII tokens and non-ASCII characters.
-    ratio, budget = planner.analysis_budget(settings)
+    # Reconstruct historical digests only. Never use this for new requests.
+    ratio = settings.get('tokens_per_han_char', planner.DEFAULT_TOKENS_PER_HAN_CHAR)
+    window = settings.get('context_window', planner.DEFAULT_CONTEXT_WINDOW)
+    budget = window * settings.get('context_split_percent', planner.DEFAULT_CONTEXT_SPLIT_PERCENT) // 100
     # The release rounded each non-ASCII run separately (one quote, or
     # two single quotes and one two-character example).
     fixed = 2384 if payload['scene_request'].get('allow_empty_scenes', True) else 2164

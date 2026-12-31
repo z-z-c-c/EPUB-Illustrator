@@ -119,7 +119,8 @@ class ReleaseTests(TestCase):
         self.state['settings']['allow_appearance_versions'] = True
         self.state['cards']['a']['form_groups'] = {}
         raw = self.write()
-        self.assertEqual(app.read(self.folder), self.state)
+        expected = dict(self.state, settings=dict(self.state['settings'], context_split_percent=75))
+        self.assertEqual(app.read(self.folder), expected)
         self.assertEqual(self.path.read_bytes(), raw)
         self.assertFalse(self.backup.exists())
         self.path.write_bytes(b'{')

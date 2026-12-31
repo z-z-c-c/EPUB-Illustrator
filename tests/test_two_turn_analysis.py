@@ -517,7 +517,7 @@ class TwoTurnAnalysis(unittest.TestCase):
         self.assertEqual(forms[3]['body_reference']['form_id'], forms[1]['id'])
         self.assertEqual(self.result['form_designs'][3]['body_reference']['form'], '半龙')
 
-    def test_unlimited_prior_roster_still_respects_token_budget(self):
+    def test_prior_roster_is_independent_of_text_budget(self):
         profiles = {str(i): dict(name=f'角色{i}', identity_kind='named', aliases=[], anchors={}, last_chapter=1)
                     for i in range(90)}
         ordered = identities.relevant_profiles(profiles, self.batch)
@@ -525,7 +525,7 @@ class TwoTurnAnalysis(unittest.TestCase):
         request = planner.with_character_profiles(self.batch, ordered, self.settings)
         self.assertEqual(len(request['prior_characters']), 90)
         small = planner.with_character_profiles(self.batch, ordered, dict(self.settings, context_window=1))
-        self.assertNotIn('prior_characters', small)
+        self.assertEqual(small, request)
 
     def test_provisional_rename_new_form_and_ranges_only_survive_replay(self):
         self.book['chapters'].extend([dict(title='再变', paragraphs=[dict(id='c2p1', text='阿青额头长出鳞片')]),

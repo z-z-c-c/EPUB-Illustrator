@@ -1,24 +1,10 @@
 'use strict';
 
-// Each tab has its own lease. A reload gets a new ID and a short grace period.
+// Tabs stay registered while idle, even when the browser suspends timers.
 {
-  const id = crypto.randomUUID().replaceAll('-', '');
-  const endpoint = '/api/tabs/' + id + '/';
-  let timer;
-  function ping() {
-    fetch(endpoint + 'ping', { method: 'POST' }).catch(() => {});
-  }
-  window.addEventListener('pageshow', () => {
-    ping();
-    timer = setInterval(ping, 30000);
-  });
-  window.addEventListener('pagehide', () => {
-    clearInterval(timer);
-    navigator.sendBeacon(endpoint + 'close');
-  });
-  document.addEventListener('visibilitychange', () => {
-    if (!document.hidden) ping();
-  });
+  const endpoint = '/api/tabs/' + crypto.randomUUID().replaceAll('-', '') + '/';
+  window.addEventListener('pageshow', () => navigator.sendBeacon(endpoint + 'ping'));
+  window.addEventListener('pagehide', () => navigator.sendBeacon(endpoint + 'close'));
 }
 
 const $ = (id) => document.getElementById(id);

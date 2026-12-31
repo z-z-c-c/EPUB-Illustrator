@@ -1,5 +1,4 @@
 import threading
-import time
 import unittest
 from http.client import HTTPConnection
 from unittest.mock import patch
@@ -42,25 +41,24 @@ class LifecycleTests(unittest.TestCase):
             s.service_actions()
             self.assertTrue(s.stopping)
 
-    def test_timeout_and_keep_alive(self):
+    def test_no_idle_timeout_and_keep_alive(self):
         s = self.server
         s.touch('lost', 'ping')
-        s.keep_alive = True
-        with patch.object(app.time, 'monotonic', return_value=time.monotonic() + 181), patch.object(s, 'shutdown'):
+        with patch.object(app.time, 'monotonic') as clock, patch.object(s, 'shutdown'):
+            clock.return_value = 10**10
             s.service_actions()
             self.assertFalse(s.stopping)
-            s.keep_alive = False
+            s.keep_alive = True
+            s.touch('lost', 'close')
+            clock.return_value += 60
             s.service_actions()
-            self.assertTrue(s.stopping)
+            self.assertFalse(s.stopping)
 
     def test_http_lifecycle(self):
         s = self.server
         thread = threading.Thread(target=s.serve_forever, args=(.05,), daemon=True)
         thread.start()
         self.addCleanup(s.shutdown)
-        self.assertTrue(app.same_instance(s.server_port))
-        with patch.object(app, 'DATA', app.DATA / 'other'):
-            self.assertFalse(app.same_instance(s.server_port))
         client = HTTPConnection('127.0.0.1', s.server_port, timeout=2)
         self.addCleanup(client.close)
         for action in ('ping', 'close'):

@@ -416,7 +416,7 @@ class IdentityAuditTests(unittest.TestCase):
         self.assertEqual(profiles['阿青']['anchors'], {'first': 'c1p1', 'latest': 'c1p2', 'narration': 'c1p1'})
         self.assertEqual(profiles['阿青']['identity_evidence']['anchor'], 'c1p1')
         self.assertNotIn('prior_characters', payload)
-        self.assertEqual(planner.with_character_profiles(payload, roster, {'context_window': 1}), payload)
+        self.assertEqual(planner.with_character_profiles(payload, roster, {'context_window': 1}), request)
 
     def test_profile_does_not_leak_chapter_id(self):
         profiles = {}

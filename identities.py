@@ -483,7 +483,7 @@ def resolve(book, scenes, results, api, *, allow_appearance_versions=True, known
         if not scoped_sightings or not card.get('appearance_versions') or card.get('scope') or key in records:
             continue
         records[key] = {'name': card['name'], 'aliases': card.get('aliases', []), 'evidence': []}
-        evidence[key] = [row for row in card.get('evidence', []) if row['anchor'] in positions][:12]
+        evidence[key] = [row for row in card.get('evidence', []) if row['anchor'] in positions]
         named.add(key)
     identity_forms = defaultdict(dict)
     if allow_appearance_versions:
@@ -501,11 +501,11 @@ def resolve(book, scenes, results, api, *, allow_appearance_versions=True, known
     remap = {key: representative(key, confirmed) for key in appearances}
     final = {}
     for key, target in remap.items():
-        entry = final.setdefault(target, {**records[target], 'evidence': evidence[target][:12]})
+        entry = final.setdefault(target, {**records[target], 'evidence': evidence[target]})
         if key != target:
             entry['aliases'] = list(dict.fromkeys([*entry.get('aliases', []), records[key]['name'],
                                                   *records[key].get('aliases', [])]))
-            entry['evidence'] = append_evidence(entry['evidence'], evidence[key][:12])[:12]
+            entry['evidence'] = append_evidence(entry['evidence'], evidence[key])
     # Resolve character-scoped form IDs after narrator and alias resolution.
     designs = []
     for result in results.values() if allow_appearance_versions else ():
@@ -521,7 +521,7 @@ def resolve(book, scenes, results, api, *, allow_appearance_versions=True, known
                 if body.get('form_id'):
                     item['body_reference']['form_id'] = body['form_id']
                 if target in final and donor not in final and donor in records:
-                    final[donor] = {**records[donor], 'evidence': evidence[donor][:12]}
+                    final[donor] = {**records[donor], 'evidence': evidence[donor]}
             designs.append((target, name_key(design['form']), item))
     # Retain donors of donors even when neither is in the selected frame.
     while True:
@@ -529,7 +529,7 @@ def resolve(book, scenes, results, api, *, allow_appearance_versions=True, known
         for target, _, design in designs:
             donor = design.get('body_reference', {}).get('character')
             if target in final and donor and donor not in final and donor in records:
-                final[donor] = {**records[donor], 'evidence': evidence[donor][:12]}
+                final[donor] = {**records[donor], 'evidence': evidence[donor]}
         if count == len(final):
             break
     clothes_by_target = defaultdict(list)
@@ -537,6 +537,7 @@ def resolve(book, scenes, results, api, *, allow_appearance_versions=True, known
         target = representative(key, confirmed)
         if target in final:
             clothes_by_target[target].extend(items)
+    seen_samples = defaultdict(set)
     for key, rows in versions.items():
         target = representative(key, confirmed)
         if target not in final or not rows:
@@ -545,12 +546,11 @@ def resolve(book, scenes, results, api, *, allow_appearance_versions=True, known
         for row in sorted(rows, key=lambda item: positions[item['anchor']]):
             version = observed.setdefault(name_key(row['name']), {'name': row['name'], 'evidence': []})
             sample = {field: row[field] for field in ('anchor', 'quote', 'description')}
-            samples = version['evidence']
-            if sample not in samples:
-                if len(samples) < 4:
-                    samples.append(sample)
-                else:
-                    samples[-1] = sample
+            seen = seen_samples[target, name_key(row['name'])]
+            signature = tuple(sample.values())
+            if signature not in seen:
+                seen.add(signature)
+                version['evidence'].append(sample)
     for key, label, design in designs:
         if key in final:
             version = final[key].setdefault('observed_versions', {}).setdefault(
@@ -610,7 +610,7 @@ def resolve(book, scenes, results, api, *, allow_appearance_versions=True, known
                     if not body.get('quote'):
                         continue
                     sample = dict(anchor=body['anchor'], quote=body['quote'], description='')
-                    if len(option['evidence']) < 4 and sample not in option['evidence']:
+                    if sample not in option['evidence']:
                         option['evidence'].append(sample)
         scene_ranges = defaultdict(list)
         for (source, anchor), rows in form_ranges.items():
@@ -701,9 +701,9 @@ def audit(book, api, records, named, appearances, evidence, positions, *, batch_
                    for key in roster}
         for key in targets:
             if form_names and key in form_names:
-                targets[key]['observed_forms'] = [name for name, _ in form_names[key].values()][:8]
+                targets[key]['observed_forms'] = [name for name, _ in form_names[key].values()]
         target_samples = {}
-        for key in roster[:24]:
+        for key in roster:
             if key not in samples:
                 anchors = appearances.get(key) or [row['anchor'] for row in evidence.get(key, ())[:1]]
                 anchors = [*anchors[:1], *form_anchors(key)]
@@ -727,7 +727,7 @@ def audit(book, api, records, named, appearances, evidence, positions, *, batch_
             if together:
                 sources[sid]['seen_together'] = together
             if form_names and key in form_names:
-                sources[sid]['observed_forms'] = [name for name, _ in form_names[key].values()][:8]
+                sources[sid]['observed_forms'] = [name for name, _ in form_names[key].values()]
 
         # Avoid illustrating a nonexistent target or a self-merge in small batches.
         example = next((sid, tid) for sid, source in source_ids.items()
@@ -814,7 +814,7 @@ def validate_merges(value, source_ids, target_ids, sent, cooccurring, appearance
             elif not any(target in cooccurring[p] for p in appearances[source]):
                 accepted[source] = target
     if errors:
-        raise ValueError('\n'.join(errors[:10]))
+        raise ValueError('\n'.join(errors))
     return accepted
 
 
@@ -928,7 +928,7 @@ def review_form_transitions(book, api, cases, positions, records, *, progress, b
                 event = case[field]
                 result[field] = event_info(event)
                 window(event['anchor'], event['quote'])
-        result['history'] = [event_info(e) for e in case['history'][-8:] if e is not case.get('return')]
+        result['history'] = [event_info(e) for e in case['history'] if e is not case.get('return')]
         return result
 
     def ask(batch):
@@ -1031,7 +1031,7 @@ def review_scene_forms(book, api, scenes, records, positions, observations, appe
     for key, catalog in catalogs.items():
         forms = {}
         for label, version, hints in catalog.values():
-            forms.setdefault(version, (label, version, [r['description'] for r in hints[:2] if r.get('description')]))
+            forms.setdefault(version, (label, version, [r['description'] for r in hints if r.get('description')]))
         options_by_character[key] = {f'V{i}': form for i, form in enumerate(forms.values(), 1)}
 
     forms_in_block = {(scene['time_block'], key) for scene in scenes if scene.get('time_block')
@@ -1261,7 +1261,7 @@ def review_scene_forms(book, api, scenes, records, positions, observations, appe
                         continue
                     if any(name_key(label.strip()) == name_key(known) for known, _, _ in options.values()):
                         continue
-                    verified[code] = (name_key(label.strip()), label.strip(), {**evidence, 'description': description.strip()[:240]})
+                    verified[code] = (name_key(label.strip()), label.strip(), {**evidence, 'description': description.strip()})
                 else:
                     label, ref = options[choice][:2]
                     if (state and state.stack and not state.suspended and evidence.get('scope') != 'scene'
@@ -1373,7 +1373,7 @@ def review_scene_forms(book, api, scenes, records, positions, observations, appe
                 if existing is None:
                     observed = records[key].setdefault('observed_versions', {}).setdefault(ref, {'name': label, 'evidence': []})
                     sample = {k: evidence[k] for k in ('anchor', 'quote', 'description')}
-                    if sample not in observed['evidence'] and len(observed['evidence']) < 4:
+                    if sample not in observed['evidence']:
                         observed['evidence'].append(sample)
                     catalogs[key][ref] = (label, ref, observed['evidence'])
                 else:

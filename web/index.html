@@ -261,10 +261,10 @@
                 </div>
               </div>
               <label>每个汉字估算 token 数<input name="tokens_per_han_char" type="number" min="0" step="any" value="2" required></label>
-              <label>分析分割阈值（%）<input name="context_split_percent" type="number" min="1" max="100" step="1" value="20" required></label>
+              <label>分析分割阈值（%）<input name="context_split_percent" type="number" min="0" max="75" step="1" value="20" required></label>
               <label>每批分析幕数上限<input name="analysis_batch_scene_limit" type="number" min="1" step="1" value="100" required></label>
             </div>
-            <p class="hint">1 M = 1,000 K = 100 万 token。第一轮选出候选位置并整理角色档案，第二轮填写场景、确定出镜角色和形态。两轮均发送本批正文，没有候选位置时跳过第二轮。分批预算最多取上下文的 75%，为回复预留空间。全书模式按正文长度估算各批幕数。</p>
+            <p class="hint">1 M = 1,000 K = 100 万 token。第一轮选出候选位置并整理角色档案，第二轮填写场景、确定出镜角色和形态。两轮均发送本批正文，没有候选位置时跳过第二轮。分割阈值为 0～75%，分析时须大于 0。按所设预算的 10% 预留档案空间。例如设置 50% 时，正文与提示词共用窗口的 45%，档案预留 5%，超额也完整发送。全书模式按正文长度估算各批幕数。</p>
             <div class="field-row">
               <label>核对角色称谓并发<input name="identity_concurrency" type="number" min="1" max="256" step="1" value="4" required></label>
               <label>每批核对角色数<input name="identities_per_batch" type="number" min="1" step="1" value="20" required></label>
@@ -320,7 +320,7 @@
             </div>
           </div>
           <label>每个汉字估算 token 数<input id="resume-tokens-per-han-char" type="number" min="0" step="any" value="2" required></label>
-          <label>分析分割阈值（%）<input id="resume-context-split-percent" type="number" min="1" max="100" step="1" value="20" required></label>
+          <label>分析分割阈值（%）<input id="resume-context-split-percent" type="number" min="0" max="75" step="1" value="20" required></label>
           <label>每批分析幕数上限<input name="analysis_batch_scene_limit" type="number" min="1" step="1" value="100" required></label>
           <label>核对角色称谓并发<input name="identity_concurrency" type="number" min="1" max="256" step="1" value="4" required></label>
           <label>每批核对角色数<input name="identities_per_batch" type="number" min="1" step="1" value="20" required></label>

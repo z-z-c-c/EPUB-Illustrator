@@ -8,7 +8,6 @@ from collections import Counter, defaultdict
 import analysis_tree
 from form_timeline import name_key
 from identities import HONORIFIC, INTRODUCTION, PRONOUNS
-from providers import ProviderError
 
 
 CANDIDATE_SCOPE = "Then list likely visible people and body\ndonors only."
@@ -32,6 +31,9 @@ Dialogue "I" cannot establish viewpoint. Use novel-language names, never pronoun
 "appearance":"visual evidence","clothes":[{"group":"top","prompt":"white linen shirt"}]}].
 """
 
+INHERITANCE_RULE = "按最小有效继承差异选择父节点，自行决定加深树或扩展分支。"
+
+
 FORMS = """
 Report visible forms as a forest per character. Omit forms for a new ordinary person to use defaults:
 "forms":[{"character_id":"C1","id":"F1","name":"普通形态","parent_id":null,
@@ -39,6 +41,7 @@ Report visible forms as a forest per character. Omit forms for a new ordinary pe
 "ranges":[{"from":"paragraph ID","through":"BATCH_END","quote":"exact onset excerpt"}]}].
 Use distinct IDs within each character and different names among siblings. Cite verbatim. Reuse existing
 IDs and labels. First consider continuing prior_form, then reusing an older form, then a child or a new root.
+""" + INHERITANCE_RULE + """
 A tree shares compatible physical traits and clothes across similar designs. Inherit by visible anatomy,
 age, scale and reusable features, NEVER by chronology. A werewolf after a half-dragon does NOT imply
 inheritance. Different bodies may be separate roots. A new eye color on a half-dragon inherits that
@@ -330,7 +333,7 @@ class CandidateAnalysis:
         self.window = window
 
     def fits(self, messages):
-        return sum(self.token_count(item['content']) + 12 for item in messages) < self.window * 0.95
+        return sum(self.token_count(item['content']) + 12 for item in messages) < self.window
 
     def scene_rules(self, data):
         return self.instructions
@@ -369,8 +372,6 @@ class CandidateAnalysis:
             messages[-1]['content'] += extra
         else:
             self.excerpts = {}
-        if not self.fits(messages):
-            raise ProviderError('候选位置、角色档案与正文接近上下文上限，请调低分析分割阈值后继续。')
         return messages
 
     def correction(self, history, previous, phase, error):
@@ -380,13 +381,12 @@ class CandidateAnalysis:
             if self.versions:
                 fields += ' and characters' if self.direct else ' and forms (or prior ranges and updates when applicable)'
         prompt = (f'Return the complete corrected JSON for {fields} only. Keep valid entries. '
-                  f'Fix these errors: {str(error)[:2000]}')
+                  f'Fix these errors: {str(error)}')
         question = {'role': 'user', 'content': prompt}
         if isinstance(previous, str) and previous.strip():
             messages = [*history, {'role': 'assistant', 'content': previous}, question]
-            if self.fits(messages):
-                return messages
-        # A truncated or very large answer may leave no room for a corrected response.
+            return messages
+        # Truncated answers have no complete previous object to include.
         if phase == 'candidates':
             return [dict(history[0], content=history[0]['content'] + '\n' + prompt), *history[1:]]
         return [*history[:-1], {'role': 'user', 'content': history[-1]['content'] + '\n' + prompt}]
@@ -472,7 +472,7 @@ class CandidateAnalysis:
                     row.update(anchor=source, identity_quote=quote)
             grouped[key].append(row)
         if errors:
-            raise ValueError('\n'.join(errors[:20]))
+            raise ValueError('\n'.join(errors))
         data['observations'].extend(citations)
         self.people, self.scopes, self.renames = {}, {}, {}
         self.local_narrators = set()
@@ -951,7 +951,7 @@ class CandidateAnalysis:
                   'counts are only for remaining slots.\n' + '\n'.join(gaps))
         messages = [*history, {'role': 'assistant', 'content': json.dumps(plan, ensure_ascii=False)},
                     {'role': 'user', 'content': prompt}]
-        return messages if self.fits(messages) else None
+        return messages
 
     def shortfalls(self, selection):
         """Report only fillable gaps, after filtering, thinning and validating explicit skips."""

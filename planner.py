@@ -256,7 +256,7 @@ DEFAULT_CONTEXT_SPLIT_PERCENT = 20
 DEFAULT_ANALYSIS_BATCH_SCENE_LIMIT = 100
 NON_ASCII = re.compile(r'[^\x00-\x7f]+')
 ASCII_WORD = re.compile(r'[A-Za-z0-9]+')
-PROFILE_TOKEN_LIMIT = 1200
+LEGACY_PROFILE_RESERVE = 1200
 
 
 def estimate_tokens(text, ratio):
@@ -335,19 +335,27 @@ def balance_batches(fragments, limit):
         start = end
 
 
+def split_percent(value):
+    if type(value) not in (int, float):
+        raise ValueError('分析分割阈值须填写 0～75 的整数百分比。')
+    value = max(0, min(value, 75))
+    if int(value) != value:
+        raise ValueError('分析分割阈值须填写整数百分比。')
+    return int(value)
+
+
 def analysis_budget(settings):
     ratio = settings.get('tokens_per_han_char', DEFAULT_TOKENS_PER_HAN_CHAR)
     window = settings.get('context_window', DEFAULT_CONTEXT_WINDOW)
-    split_percent = settings.get('context_split_percent', DEFAULT_CONTEXT_SPLIT_PERCENT)
-    return ratio, window * split_percent // 100
+    percent = split_percent(settings.get('context_split_percent', DEFAULT_CONTEXT_SPLIT_PERCENT))
+    return ratio, window * percent // 100
 
 
 def analysis_input_budget(payload, settings):
+    # Reserve 10% of the configured budget before accounting for instructions.
+    # This affects only text packing, never the size of the attached roster.
     ratio, budget = analysis_budget(settings)
-    if payload.get('analysis_version') in TWO_TURN:
-        # The second turn includes the candidates and roster alongside the original text.
-        budget = min(budget, settings.get('context_window', DEFAULT_CONTEXT_WINDOW) * 3 // 4)
-    return ratio, budget
+    return ratio, budget - budget // 10
 
 
 def request_tokens(payload, ratio, instructions):
@@ -367,7 +375,7 @@ def pack_analysis(payload, settings, *, profiles_expected=False, legacy_layout=F
         instructions = instructions.replace(TIME_BLOCK_OUTPUT_RULE, 'Leave time_block out when continuity is unclear. ')
     envelope = {**payload, 'chapters': []}
     content_budget = budget - request_tokens(envelope, ratio, instructions)
-    reserve = min(PROFILE_TOKEN_LIMIT, max(0, content_budget // 10))
+    reserve = min(LEGACY_PROFILE_RESERVE, max(0, content_budget // 10))
     if request_tokens(payload, ratio, instructions) <= budget - (reserve if profiles_expected else 0):
         return [payload]
     limit = content_budget + 2 - reserve
@@ -413,21 +421,11 @@ def extraction_profile(profile, prior_form=None):
 def with_character_profiles(payload, profiles, settings, *, prior_forms=None, form_history=None):
     if not profiles:
         return payload
-    ratio, budget = analysis_input_budget(payload, settings)
-    space = budget - request_tokens(payload, ratio, extraction_instructions(payload))
-    available = min(profile_reserve(payload, budget), space)
+    if direct_bindings(payload):
+        return direct_forms.roster(payload, profiles, prior_forms)
     roster = []
     incremental = (payload.get('analysis_version') in TWO_TURN
                    and payload['scene_request'].get('appearance_versions'))
-    prefix = estimate_tokens(json.dumps({'prior_characters': []}), ratio)
-    separator = estimate_tokens(', ', ratio)
-    if direct_bindings(payload):
-        # Use spare space in a short batch before dropping relevant complete trees.
-        return direct_forms.roster(payload, profiles, space - prefix,
-                                   lambda row: estimate_tokens(json.dumps(row, ensure_ascii=False), ratio) + separator,
-                                   prior_forms)
-    used = prefix
-    instructions = estimate_tokens(novel_analysis.INCREMENTAL, ratio) if incremental else 0
     persistent = {name_key(p['name']): p['persistent_id'] for p in profiles if p.get('persistent_id')}
 
     def character_id(key):
@@ -454,35 +452,10 @@ def with_character_profiles(payload, profiles, settings, *, prior_forms=None, fo
                 current = profile['form_designs'].get(name_key(prior['name']))
                 if current:
                     prior.update({k: current[k] for k in ('id', 'label') if k in current})
-        options = [entry]
-        if entry.get('form_designs'):
-            options.append({**entry, 'form_designs': [
-                {k: v for k, v in item.items() if k in ('form', 'label', 'parent_id', 'id', 'provisional')}
-                for item in entry['form_designs']]})
         if history:
-            options.insert(0, {**entry, 'form_history': history})
-        if entry.get('original_clothes'):
-            options.append({k: v for k, v in options[-1].items() if k != 'original_clothes'})
-        if prior:
-            compact = {field: prior[field] for field in ('name', 'id', 'label', 'at_boundary') if field in prior}
-            options.append({k: v for k, v in entry.items() if k != 'form_designs'})
-            options.append({'name': entry['name'], 'identity_kind': 'named', 'aliases': [], 'prior_form': compact,
-                            **({'id': entry['id']} if 'id' in entry else {})})
-        for option in options:
-            # Each entry is separated by JSON punctuation, so its token cost is additive.
-            cost = estimate_tokens(json.dumps(option, ensure_ascii=False), ratio) + (separator if roster else 0)
-            extra = instructions if option.get('id') else 0
-            if used + cost + extra <= available:
-                roster.append(option)
-                used += cost + extra
-                if extra:
-                    instructions = 0
-                break
-    return {**payload, 'prior_characters': roster} if roster else payload
-
-
-def profile_reserve(payload, budget):
-    return max(PROFILE_TOKEN_LIMIT, budget // 10) if payload.get('analysis_version') in TWO_TURN else PROFILE_TOKEN_LIMIT
+            entry['form_history'] = history
+        roster.append(entry)
+    return {**payload, 'prior_characters': roster}
 
 
 def analysis_batches(book, settings, remaining=None, *, supplement=None, allocated=None, covered_anchors=(),
@@ -548,8 +521,7 @@ def pack_analysis_by_chapter(payload, settings, scene_limit):
     ratio, budget = analysis_input_budget(payload, settings)
     envelope = {**payload, 'chapters': []}
     content_budget = budget - request_tokens(envelope, ratio, extraction_instructions(payload))
-    reserve = min(profile_reserve(payload, budget), max(0, content_budget // 10))
-    token_limit = content_budget + 2 - reserve
+    token_limit = content_budget + 2
     if token_limit <= 0:
         raise ValueError('上下文预算太小，无法容纳分析指令。请提高上下文上限或分割阈值，也可以缩短画面要求。')
 
@@ -838,7 +810,7 @@ def validated_form_events(payload, rows, observations, scenes, passages, chapter
             event['inferred'] = True
         hint = row.get('duration_hint')
         if isinstance(hint, str) and hint.strip():
-            event['duration_hint'] = hint.strip()[:100]
+            event['duration_hint'] = hint.strip()
         events.append(event)
         # A well-supported change can be the only source of a previously unseen form.
         identity = anchor, name_key(name), name_key(form)
@@ -991,8 +963,8 @@ def extract(api, payload, *, batch_number=None, batch_total=None, settings=None,
             cast = list(dict.fromkeys(name.strip() for name in row['cast']))
             title = row.get('title')
             title = title.strip() if isinstance(title, str) else ''
-            scene = {'anchor': anchor, 'title': title[:100] or f'插图 {anchor}',
-                     'summary': row['summary'].strip()[:600], 'cast': cast}
+            scene = {'anchor': anchor, 'title': title or f'插图 {anchor}',
+                     'summary': row['summary'].strip(), 'cast': cast}
             if anchor in offsets:
                 scene['offset'] = offsets[anchor]
             cast_counts = row.get('cast_counts')
@@ -1027,7 +999,7 @@ def extract(api, payload, *, batch_number=None, batch_total=None, settings=None,
                             and isinstance(quote, str) and quote.strip()
                             and any(quote.strip() in text for text in passages[source])
                             and isinstance(description, str) and description.strip()):
-                        scene['visual_context'][field] = {'text': description.strip()[:200], 'anchor': source,
+                        scene['visual_context'][field] = {'text': description.strip(), 'anchor': source,
                                                           'quote': quote.strip()}
                         continue
                 scene['visual_context'][field] = None
@@ -1037,7 +1009,7 @@ def extract(api, payload, *, batch_number=None, batch_total=None, settings=None,
                     note = row['cast_notes'].get(name)
                     if not isinstance(note, dict) or not isinstance(note.get('cue'), str) or not note['cue'].strip():
                         continue
-                    notes[name] = {'cue': note['cue'].strip()[:180]}
+                    notes[name] = {'cue': note['cue'].strip()}
                     evidence = note.get('anchor')
                     if isinstance(evidence, str) and chapter_by_anchor.get(evidence) == chapter_by_anchor[anchor]:
                         notes[name]['anchor'] = evidence
@@ -1068,9 +1040,6 @@ def extract(api, payload, *, batch_number=None, batch_total=None, settings=None,
                 quote = row.get('identity_quote')
                 quote = quote.strip() if isinstance(quote, str) else ''
                 appearance = str(row.get('appearance') or '')
-                if not (versions_enabled and row.get('appearance_version')
-                        and payload.get('analysis_version') in TWO_TURN):
-                    appearance = appearance[:450]
                 observations.append({'name': name, 'anchor': row['anchor'],
                                      'appearance': appearance,
                                      'aliases': [str(n).strip() for n in row.get('aliases', [])],
@@ -1379,7 +1348,7 @@ def generated_versions(row, observed, existing=None):
         profile = generated_appearance(option)
         if option.get('subject_kind') in ('individual', 'group'):
             profile['subject_kind'] = option['subject_kind']
-        variants[key] = {'name': label.strip(), 'profile': profile, 'evidence': citations[:6]}
+        variants[key] = {'name': label.strip(), 'profile': profile, 'evidence': citations}
         if option.get('removed_traits'):
             variants[key]['removed_traits'] = card_traits(option['removed_traits'])
     if aliases.keys() != observed.keys():
@@ -2101,8 +2070,8 @@ def plot_item(row):
         raise ValueError('剧情道具的启用状态无效。')
     group = clothing_text(row.get('group', '')) if kind in {'worn', 'removed'} else ''
     label = clothing_text(row.get('group_label', '')) if kind in {'worn', 'removed'} else ''
-    item = {'kind': kind, 'prompt': prompt_text(row.get('prompt'))[:160], 'group': group[:80],
-            'group_label': label[:40], 'enabled': enabled, 'visible': visible}
+    item = {'kind': kind, 'prompt': prompt_text(row.get('prompt'))[:160], 'group': group,
+            'group_label': label, 'enabled': enabled, 'visible': visible}
     if kind == 'worn' and 'group_conflicts' in row:
         conflicts = row['group_conflicts']
         item['group_conflicts'] = list(dict.fromkeys(conflicts)) if (
@@ -2470,7 +2439,7 @@ def choose_prompts(api, scenes, book, cards, settings):
                             (state == 'not_worn' and (item['id'] == 'free_text' or item.get('kind') == 'held'))):
                         raise ValueError(f'{key}: invalid wardrobe adjustment; explain not_worn or uncertain decisions')
                     seen.add(item['id'])
-                    decisions[item['id']] = {'state': state, 'reason': reason.strip()[:160]}
+                    decisions[item['id']] = {'state': state, 'reason': reason.strip()}
             adjustments[key] = decisions
         if adjustments:
             prompt['wardrobe_adjustments'] = adjustments
