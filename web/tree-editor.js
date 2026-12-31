@@ -402,7 +402,8 @@ function drawTreeCardEditor(key, card, allowRedraw) {
       const [id, depth] = stack.pop();
       const branch = children.get(id);
       const node = forms()[id];
-      const hue = branch ? (162 + depth * 137) % 360 : formHue(id);
+      const colorDepth = branch ? depth : Math.max(0, depth - 1);
+      const hue = (162 + colorDepth * 137) % 360;
       append(id, node.name + (id === view.tree.default_form_id ? ' · 默认' : ''), depth, !!branch, hue);
       if (branch) {
         append(id, '基础形态', depth + 1, false, hue);
