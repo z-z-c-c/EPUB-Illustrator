@@ -17,10 +17,13 @@ spoilers. Give each distinct paragraph ID a short moment. Then list likely visib
 donors only. Defer final cast and scene details.
 Read even unillustrated passages for introductions, changes, permanent appearance, anatomy and size.
 Separate garments. Never invent facts. Use empty arrays or empty appearance when unknown.
-One batch ID per person across observations. Distinguish namesakes by ID and stable descriptive qualifiers.
+Use separate observations with the SAME id and name for evidence at different paragraphs.
+Keep appearance and clothes at their original anchor. An identity_quote must be a verbatim excerpt
+at its own observation's anchor. Omit it on visual-only observations. Distinguish namesakes by ID and stable descriptive qualifiers.
 Never merge independent people seen together by alias or honorific. An independently acting clone is a separate
 character with its own ID and card even if identical. Mark its observation independent_clone:true.
-An illusion or past self of ONE person can share that ID with different forms. On revelation keep ID, give aliases and identity_quote.
+An illusion or past self of ONE person can share that ID with different forms. On a true name reveal keep the
+same ID, use the revealed name consistently and include the former name in aliases.
 Use named for known names, unnamed for descriptive roles, narrator for unknown viewpoints. Unnamed roles
 may span chapters with evidence. For unidentified narrators spanning chapters set continuous_pov:true
 on an observation only for verified viewpoint continuity (ongoing action, memory), else split IDs.
@@ -55,7 +58,9 @@ or BATCH_END if still active. Absent characters carry automatically. Do not list
 Report ONLY inclusive paragraph ranges in reading order. Do not report events or actions.
 Each active range must have from and through. Use paragraph IDs supplied in this batch. Cite a
 short exact excerpt at the start when possible. One form may have many separated ranges.
-For the same character, ranges MUST NOT overlap, including across roots. With an open prior_form,
+For the same character, ranges MUST NOT overlap, including across roots.
+End the old range at the paragraph immediately BEFORE the new onset. Cite the onset in the new range.
+With an open prior_form,
 the first range must start no later than the first selected appearance. Maintain continuity for ongoing main characters even offscreen. Leave gaps only when genuinely unknown.
 For an isolated vision or flashback, split the ordinary range before and after it. For example:
 ordinary c1p1..c1p4 and c1p6..c1p10, vision c1p5..c1p5. A single paragraph uses equal endpoints.
@@ -395,7 +400,7 @@ class CandidateAnalysis:
         return candidates[0] if len(candidates) == 1 else anchor
 
     def identity_citation(self, anchor, quote, names):
-        """Only search the entire batch for a missing anchor and a distinctive verbatim quote."""
+        """Keep visual observations separate from uniquely located identity evidence."""
         if not label(quote):
             return None
         if self.cited(anchor, quote):
@@ -409,6 +414,14 @@ class CandidateAnalysis:
         source = self.nearby_citation(anchor, quote)
         if source != anchor:
             return source, quote
+        # Only a distinctive named quote may relocate far from a valid visual anchor.
+        # Preserve the original spelling of typographic name separators.
+        if len(re.findall(r'\w', quote)) >= 4 and any(len(n) >= 2 and n in quote for n in names):
+            pattern = re.compile(re.escape(quote).replace('·', '[·•]'))
+            hits = {(pid, match.group()) for pid in self.ids for text in self.passages[pid]
+                    if (match := pattern.search(text))}
+            if len(hits) == 1:
+                return hits.pop()
         # A fuzzy match must be unique at the supplied anchor. Never guess a new location as well.
         matches = {excerpt for text in self.passages[anchor] for excerpt in restored_excerpts(text, quote, names)}
         if len(matches) == 1:
@@ -456,11 +469,26 @@ class CandidateAnalysis:
         if errors:
             raise ValueError('\n'.join(errors[:20]))
         data['observations'].extend(citations)
-        self.people, self.scopes = {}, {}
+        self.people, self.scopes, self.renames = {}, {}, {}
         self.local_narrators = set()
         names = defaultdict(list)
         for key, entries in grouped.items():
+            old_key = self.prior_ids.get(key)
+            if old_key is not None:
+                old = self.prior[old_key]['name']
+                former = {name_key(pair['old']) for batch in self.history
+                          if (pair := batch.get('character_renames', {}).get(key))}
+                for row in entries:
+                    # A later use of the former title does not undo a reveal.
+                    if name_key(row['name']) in former:
+                        row['name'] = old
+                    elif name_key(row['name']) != old_key:
+                        row.setdefault('aliases', []).append(old)
             name, kind = reconcile_identity(key, entries)
+            if old_key is not None and name_key(name) != old_key:
+                # Resolve forms against the existing catalog until both turns succeed.
+                self.renames[key] = dict(old=old, new=name)
+                name = old
             self.people[key] = name
             names[name_key(name)].append(key)
             self.scopes[key] = None if kind == 'named' else min(self.chapters[o['anchor']] for o in entries)
@@ -488,6 +516,17 @@ class CandidateAnalysis:
                     self.people[key] = unique
                     for row in grouped[key]:
                         row['name'] = unique
+        # Preserve distinct IDs when a revealed name is already in use.
+        used.update(self.prior)
+        used.update(self.design_catalog)
+        for key, pair in self.renames.items():
+            if name_key(pair['new']) in used:
+                pair['new'] += f'（{key}）'
+                while name_key(pair['new']) in used:
+                    pair['new'] += '·2'
+                for row in grouped[key]:
+                    row['name'] = pair['new']
+            used.add(name_key(pair['new']))
         self.forms = {}
         self.ranges = []
         self.references = {}
@@ -514,8 +553,6 @@ class CandidateAnalysis:
         for obs in rows(plan, 'observations'):
             if label(obs.get('id')) and label(obs.get('name')):
                 key = name_key(obs['name'])
-                if obs['id'] in self.prior_ids and key != self.prior_ids[obs['id']]:
-                    raise ValueError('A prior character ID must keep its established name')
                 owners.setdefault(obs['id'], key)
         return owners
 
@@ -757,12 +794,23 @@ class CandidateAnalysis:
         by_owner = self._collect_forms(data)
         self.forest = analysis_tree.Forest(self, by_owner)
         intervals = defaultdict(list)
+        sources = {}
         for (owner, fid), row in self.forms.items():
             for span in rows(row, 'ranges'):
                 self._interval(owner, row, span, intervals)
+                sources[owner, fid, self.ranges[-1]['from']] = (span, self.ranges[-1])
         for owner, values in intervals.items():
             spans = sorted(values)
             for previous, current in zip(spans, spans[1:]):
+                # Repair only an explicit shared endpoint with a cited new onset.
+                if (previous[0] < current[0] == previous[1] and previous[2] != current[2]
+                        and self.references[owner, previous[2]] != self.references[owner, current[2]]):
+                    old, normalized = sources[owner, previous[2], previous[3]]
+                    new, _ = sources[owner, current[2], current[3]]
+                    boundary = current[3]
+                    if (old['through'] == new['from'] == boundary and self.cited(boundary, new.get('quote'))):
+                        old['through'] = normalized['through'] = self.ids[current[0] - 1]
+                        continue
                 if current[0] <= previous[1]:
                     raise ValueError(f'{owner} {previous[2]} and {current[2]} overlap at {current[3]}. '
                                      'Split inclusive ranges.')
@@ -1031,6 +1079,7 @@ class CandidateAnalysis:
                 for body in items if isinstance(items, list) else []:
                     fid = body.get('id') if isinstance(body, dict) else None
                     if label(fid):
+                        body['anchor'] = self.nearby_citation(body.get('anchor'), body.get('quote'))
                         fid = self._resolve_id(key, fid, body=body)
                     if (label(fid) and (key, fid) in self.references and self.cited(body.get('anchor'), body.get('quote'))
                             and self.chapters[body['anchor']] == self.chapters[anchor]):
@@ -1070,5 +1119,6 @@ class CandidateAnalysis:
                     earlier_observations=earlier,
                     identity_scopes={self.people[k]: scope for k, scope in self.scopes.items() if scope},
                     form_designs=self.designs,
+                    character_renames=self.renames,
                     form_updates=self.form_updates,
                     form_ranges=[r for r in self.ranges if r['name'] in active])

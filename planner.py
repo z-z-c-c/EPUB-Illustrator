@@ -10,7 +10,7 @@ import novel_analysis
 import tree_cards
 import wardrobe
 from form_timeline import ACTIONS, NEEDS_FORM
-from identities import PRONOUNS, character_name, name_key
+from identities import PRONOUNS, apply_character_names, character_name, name_key
 from providers import JSON_INSTRUCTION, prompt_text
 
 
@@ -170,7 +170,8 @@ EXTRACTION_ADDENDUM = (
     'Reuse matching custom_clothing_groups labels from prior_characters when supported by the current text. '
     'The optional prior_characters list contains provisional identities from previously read text. Use it as '
     'reference data and reuse a known personal name in both cast and observations when the current text '
-    'supports that identity, even if the local narration calls them I. Match across batches on evidence, '
+    'supports that identity (unless a new name is revealed), even if the local narration calls them I. '
+    'Match across batches on evidence, '
     'never on a shared pronoun, occupation, similar looks or chapter proximity alone. Keep unknown titles or '
     'narrators local when uncertain. In an observation add "narrates":true when the identified person is this '
     'passage’s actual narrator, including when the narrator has a known name. If the anchor explicitly links '
@@ -409,6 +410,11 @@ def with_character_profiles(payload, profiles, settings, *, prior_forms=None, fo
     separator = estimate_tokens(', ', ratio)
     used = prefix
     instructions = estimate_tokens(novel_analysis.INCREMENTAL, ratio) if incremental else 0
+    persistent = {name_key(p['name']): p['persistent_id'] for p in profiles if p.get('persistent_id')}
+
+    def character_id(key):
+        return persistent.get(key) or novel_analysis.stable_id('P', key)
+
     for profile in profiles:
         key = name_key(profile['name'])
         named = profile['identity_kind'] == 'named'
@@ -419,12 +425,12 @@ def with_character_profiles(payload, profiles, settings, *, prior_forms=None, fo
         history = (form_history or {}).get(key) if named else None
         entry = extraction_profile(profile, prior)
         if incremental and named and entry.get('form_designs'):
-            entry['id'] = novel_analysis.stable_id('P', key)
+            entry['id'] = character_id(key)
             for design in entry['form_designs']:
                 body = design.get('body_reference')
                 if body and body.get('name') and body.get('form_id'):
                     design['body_reference'] = {
-                        'character_id': novel_analysis.stable_id('P', name_key(body['name'])),
+                        'character_id': character_id(name_key(body['name'])),
                         'form_id': body['form_id']}
             if prior:
                 current = profile['form_designs'].get(name_key(prior['name']))
@@ -1085,6 +1091,8 @@ def extract(api, payload, *, batch_number=None, batch_total=None, settings=None,
             result['form_designs'] = value['form_designs']
             if value.get('form_updates'):
                 result['form_updates'] = value['form_updates']
+            if value.get('character_renames'):
+                result['character_renames'] = value['character_renames']
         elif versions_enabled:
             ranges = validated_form_ranges(payload, value.get('form_ranges'), observations, passages)
             if ranges:
@@ -1118,8 +1126,11 @@ def extract(api, payload, *, batch_number=None, batch_total=None, settings=None,
             outgoing, scene_instructions(outgoing), passages, chapter_by_anchor, filter_candidates=filter_candidates,
             token_count=lambda text: estimate_tokens(text, ratio),
             window=settings.get('context_window', DEFAULT_CONTEXT_WINDOW), **turn_options)
-        return api.ask(extraction_instructions(outgoing), outgoing, validate, timeout=600,
-                       diagnostic=diagnostic, analysis_turn=turn)
+        result = api.ask(extraction_instructions(outgoing), outgoing, validate, timeout=600,
+                         diagnostic=diagnostic, analysis_turn=turn)
+        if result.get('character_renames'):
+            apply_character_names(result, result['character_renames'])
+        return result
     return api.ask(extraction_instructions(outgoing), outgoing, validate, timeout=600, diagnostic=diagnostic)
 
 

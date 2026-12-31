@@ -628,6 +628,72 @@ class TwoTurnAnalysis(unittest.TestCase):
         self.assertEqual(req.call_count, 1)
         self.assertEqual([row['form_designs'][0]['label'] for row in result.values()], ['青年'] * 2)
 
+    def test_simultaneous_citations_relocate_only_unique_nearby_quotes(self):
+        bodies = [dict(id='F2', anchor='c1p3', quote='长出龙角'), dict(id='F3', anchor='c1p3', quote='左眼变蓝')]
+        reply = dict(scenes=[dict(self.final['scenes'][0], simultaneous_forms={'C1': bodies})])
+        self.assertEqual(len(self.run_requests(completion(self.plan), completion(reply))), 2)
+        actual = self.result['scenes'][0]['simultaneous_forms']['阿青']
+        self.assertEqual([item['anchor'] for item in actual], ['c1p2', 'c1p3'])
+        bodies[0].update(anchor='c1p2', quote='左眼')
+        _, _, retry = self.run_requests(*map(completion, (self.plan, reply, self.final)))
+        self.assertIn('invalid simultaneous forms', retry[-1]['content'])
+
+    def test_character_reveal_updates_history_and_preserves_persistent_id_on_resume(self):
+        self.settings['analysis_batch_scene_limit'] = 1
+        self.book['chapters'].extend([
+            dict(title='揭晓', paragraphs=[dict(id='c2p1', text='老人回头。'), dict(id='c2p2', text='阿青的真名是梅林。')]),
+            dict(title='再会', paragraphs=[dict(id='c3p1', text='大家又叫梅林阿青。')])])
+        owner = novel_analysis.stable_id('P', '阿青')
+        def pair(anchor, aliases):
+            scene = dict(anchor=anchor, summary='再会', cast=[owner], cast_versions={owner:'F2'})
+            obs = dict(id=owner, name='梅林', anchor=anchor, aliases=aliases)
+            return turns(dict(scenes=[scene]), dict(observations=[obs], forms=[]))
+        self.plan['observations'][0]['clothes'] = [dict(group='top', prompt='white shirt', form_id='F1')]
+        replies = [self.plan, self.final, *pair('c2p2', [])]
+        state = {'settings': self.settings}
+        with patch('providers.request', side_effect=[*map(completion, replies), providers.ProviderError('offline')]):
+            with self.assertRaisesRegex(providers.ProviderError, 'offline'):
+                app.extract_book(self.folder, state, self.book, self.api, None)
+        later, scene = pair('c3p1', ['梅林'])
+        later['observations'][0]['name'] = '阿青'
+        with patch('providers.request', side_effect=list(map(completion, (later, scene)))) as req:
+            results = app.extract_book(self.folder, state, self.book, self.api, None)
+            replay = app.extract_book(self.folder, state, self.book, self.api, None)
+        self.assertEqual(results, replay)
+        prior, = json.loads(req.call_args_list[0].args[1]['messages'][1]['content'])['prior_characters']
+        self.assertEqual((prior['id'], prior['name']), (owner, '梅林'))
+        self.assertIn('阿青', prior['aliases'])
+        first, middle, last = results.values()
+        self.assertEqual(first['scenes'][0]['cast_versions'], {'梅林':'异瞳'})
+        self.assertIn('梅林', first['scenes'][0]['cast_notes'])
+        self.assertTrue(first['observations'][0]['clothes'])
+        for batch in results.values():
+            self.assertEqual(batch['scenes'][0]['cast'], ['梅林'])
+            for field in ('observations', 'form_ranges', 'form_designs'):
+                self.assertTrue(all(r['name'] == '梅林' for r in batch[field]))
+        _, scenes = planner.select(self.book, results, self.settings)
+        with patch('identities.audit', return_value={}):
+            resolved = identities.resolve(self.book, scenes, results, self.api)
+        self.assertEqual(list(resolved), ['梅林'])
+        self.assertIn('阿青', resolved['梅林']['aliases'])
+        self.assertTrue(resolved['梅林']['original_clothes'])
+
+    def test_prior_id_reveal_with_mixed_observations_keeps_namesakes_separate(self):
+        design = dict(id='F1', form='human', label='human', parent_id=None)
+        self.batch['prior_characters'] = [
+            dict(id=key, name=name, identity_kind='named', form_designs=[design])
+            for key, name in [('P1', 'King'), ('P2', 'Merlin')]]
+        plan = dict(self.plan, forms=[], observations=[
+            dict(id='P1', name='King', anchor='c1p1'),
+            dict(id='P1', name='Merlin', anchor='c1p2'),
+            dict(id='P2', name='Merlin', anchor='c1p3')])
+        final = dict(scenes=[dict(anchor='c1p3', summary='Together', cast=['P1', 'P2'])])
+        self.assertEqual(len(self.run_requests(completion(plan), completion(final))), 2)
+        first, second = self.result['scenes'][0]['cast']
+        self.assertEqual(second, 'Merlin')
+        self.assertNotEqual(first, second)
+        self.assertEqual(self.result['character_renames']['P1'], dict(old='King', new=first))
+
     def test_incremental_rename_and_old_style_forms_keep_one_identity(self):
         design = dict(id='V1', form='普通形态', label='普通形态', group='默认形态组', group_id='G1',
                       group_provisional=True, provisional=True)
@@ -661,10 +727,30 @@ class TwoTurnAnalysis(unittest.TestCase):
     def test_correct_overlapping_intervals_before_filling_scenes(self):
         overlap = copy.deepcopy(self.plan)
         overlap['forms'][0]['ranges'][0]['through'] = 'c1p2'
-        first, fix, second = self.run_requests(*map(completion, (overlap, self.plan, self.final)))
-        self.assertIn('overlap', fix[-1]['content'])
+        first, second = self.run_requests(*map(completion, (overlap, self.final)))
         self.assertEqual(second[:2], first)
-        self.assertEqual(len(self.result['scenes']), 1)
+        self.assertEqual(json.loads(second[2]['content'])['forms'], self.plan['forms'])
+        self.assertEqual(self.result['form_ranges'][0]['through'], 'c1p1')
+
+    def test_uncertain_overlap_requires_correction(self):
+        for end, quote in [('c1p3', '长出龙角'), ('c1p2', '没有证据')]:
+            overlap = copy.deepcopy(self.plan)
+            overlap['forms'][0]['ranges'][0]['through'] = end
+            overlap['forms'][1]['ranges'][0]['quote'] = quote
+            _, fix, _ = self.run_requests(*map(completion, (overlap, self.plan, self.final)))
+            self.assertIn('overlap', fix[-1]['content'])
+
+    def test_distant_introduction_is_separate_from_visual_observation(self):
+        self.book['chapters'][0]['paragraphs'].append(dict(id='c1p5', text='我叫阿青•梅林。'))
+        self.batch, = planner.analysis_batches(self.book, self.settings)
+        self.plan['observations'][0]['identity_quote'] = '我叫阿青·梅林。'
+        first, second = self.run_requests(*map(completion, (self.plan, self.final)))
+        visual, identity = json.loads(second[2]['content'])['observations']
+        self.assertEqual((visual['anchor'], visual['appearance']), ('c1p1', '黑发'))
+        self.assertNotIn('identity_quote', visual)
+        self.assertEqual(identity['id'], visual['id'])
+        self.assertEqual((identity['anchor'], identity['identity_quote']), ('c1p5', '我叫阿青•梅林。'))
+        self.assertIn('separate observations', first[0]['content'])
 
     def test_selection_keeps_all_distinct_ids_and_only_their_metadata(self):
         self.batch, = planner.analysis_batches(self.book, dict(self.settings, allow_appearance_versions=False))

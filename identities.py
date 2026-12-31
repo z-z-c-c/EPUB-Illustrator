@@ -59,6 +59,30 @@ def clean_observation(row, chapter):
             'aliases': [character_name(alias, chapter) for alias in row.get('aliases', [])]}
 
 
+def apply_character_names(result, renames):
+    """Publish a name change across structured fields, keeping source quotations intact."""
+    changes = {name_key(pair['old']): pair for pair in renames.values()}
+    local = {name_key(row['name']) for row in result['observations']
+             if row.get('identity_kind', 'named') != 'named'}
+    for key in local:
+        changes.pop(key, None)
+    for scene in result['scenes']:
+        mapping = {n: changes[name_key(n)]['new'] for n in scene['cast'] if name_key(n) in changes}
+        if mapping:
+            remap_scene_cast(scene, mapping)
+    for row in result['observations']:
+        pair = changes.get(name_key(row['name']))
+        if pair:
+            row['name'] = pair['new']
+            row['aliases'] = list(dict.fromkeys(a for a in [*row.get('aliases', ()), pair['old']]
+                                                if name_key(a) != name_key(pair['new'])))
+    for field in ('form_designs', 'form_ranges', 'form_updates', 'form_events'):
+        for row in result.get(field, ()):
+            for item in (row, row.get('body_reference')):
+                if item and item.get('name') and name_key(item['name']) in changes:
+                    item['name'] = changes[name_key(item['name'])]['new']
+
+
 def add_profiles(profiles, result, positions):
     observations = [clean_observation(row, positions[row['anchor']][0]) for row in result['observations']]
     scoped = {(positions[row['anchor']][0], name_key(row['name'])): row['identity_kind']
@@ -113,6 +137,10 @@ def add_profiles(profiles, result, positions):
             profile.setdefault('form_designs', {}).update(row['known_designs'])
         if row.get('unavailable_form_ids'):
             profile['unavailable_form_ids'] = row['unavailable_form_ids']
+    for owner, pair in result.get('character_renames', {}).items():
+        profile = profiles.get(name_key(pair['new']))
+        if profile:
+            profile['persistent_id'] = owner
     for design in result.get('form_designs', ()):
         profile = profiles.get(name_key(design['name']))
         if not profile or profile['identity_kind'] != 'named':

@@ -722,6 +722,28 @@ def extract_book(folder, state, book, api, stop, *, supplement=None, known_obser
             if key not in results:
                 if 'analysis_scope' not in result:
                     cached[key] = {**result, 'analysis_scope': analysis_scope(payload, attempt)}
+                renames = result.get('character_renames')
+                if renames:
+                    # Only a validated final turn can publish a new primary name. The history
+                    # and the new result are written in the same atomic checkpoint below.
+                    for earlier in results.values():
+                        identities.apply_character_names(earlier, renames)
+                    for owner, pair in renames.items():
+                        old, new = map(identities.name_key, (pair['old'], pair['new']))
+                        profile = profiles.pop(old)
+                        profile.update(name=pair['new'], persistent_id=owner)
+                        profile['aliases'] = list(dict.fromkeys(a for a in [*profile['aliases'], pair['old']]
+                                                               if identities.name_key(a) != new))
+                        profiles[new] = profile
+                        for current, states in boundaries.values():
+                            for mapping in (current, states):
+                                if old in mapping:
+                                    mapping[new] = mapping.pop(old)
+                        for other in profiles.values():
+                            for design in other.get('form_designs', {}).values():
+                                body = design.get('body_reference')
+                                if body and identities.name_key(body.get('name', '')) == old:
+                                    body['name'] = pair['new']
                 changes = result.get('form_updates', ())
                 analysis_tree.apply_history(changes, results.values(), profiles)
                 for change in changes:
