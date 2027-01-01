@@ -3413,7 +3413,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def edit_cards(self, state, changes):
         cards = state['cards']
-        previous = cards.copy()
+        previous_cards = cards.copy()
         if not isinstance(changes, dict) or changes.keys() - cards.keys():
             raise ValueError('包含未知角色或角色卡格式无效。')
         changed = set()
@@ -3490,7 +3490,7 @@ class Handler(BaseHTTPRequestHandler):
                 changed.add(key)
         if changed:
             # Validate all submitted drafts against their original stamps before updating dependents.
-            changed.update(tree_cards.save_body_edits(cards, previous, changed))
+            changed.update(tree_cards.save_body_edits(cards, previous_cards, changed))
         return changed
 
     def edit_paused_cards(self, state, body):

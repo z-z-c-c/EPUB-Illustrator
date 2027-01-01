@@ -11,6 +11,21 @@ import app
 
 
 class ReadyCardsTest(unittest.TestCase):
+    def test_single_form_wardrobe_edit_marks_only_affected_scenes(self):
+        state = dict(settings=dict(app.DEFAULTS, allow_appearance_versions=False),
+                     cards={'alice': dict(name='Alice', traits=['black hair'])},
+                     scenes=[dict(id='one', active=True, cast=['alice'], looks={'alice': {}}),
+                             dict(id='two', active=True, cast=[])])
+        handler = object.__new__(app.Handler)
+        closet = dict(app.wardrobe.empty_closet(), enabled=True, items=[
+            dict(id='a' * 32, group='top', prompt='green shirt', source='user')])
+        changes = {'alice': dict(tag='', traits=['black hair'], wardrobe=closet)}
+        affected = app.tree_scenes.affected_scenes(state, changes, handler.edit_cards)
+        self.assertEqual(affected, ['one'])
+        self.assertEqual(state['cards']['alice']['wardrobe']['items'][0]['prompt'], 'green shirt')
+        self.assertNotIn('alice', state['scenes'][0]['looks'])
+        self.assertNotIn('form_tree', state['cards']['alice'])
+
     def test_save_then_rerender_one_scene(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(app, 'DATA', Path(tmp)):
             state = app.create_project(b'Chapter one.', settings={'translate_features': False}, source_format='txt')
