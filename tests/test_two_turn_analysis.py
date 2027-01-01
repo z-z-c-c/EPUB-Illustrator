@@ -941,8 +941,7 @@ class TwoTurnAnalysis(unittest.TestCase):
         check = copy.deepcopy(state['cards'])
         check['小林']['form_tree']['forms']['F1']['wardrobe'] = dict(
             enabled_here=True, items=[dict(id='donor', source='user', group='top', prompt='coat')])
-        del check['阿青']['form_tree']['forms']['F2']['body_pinned']
-        app.tree_cards.pin_bodies(check, ['阿青'])
+        app.tree_cards.sync_bodies(check, ['阿青'])
         self.assertFalse(check['阿青']['form_tree']['forms']['F2'].get('wardrobe', {}).get('items'))
         donor['form_groups'][planner.form_group_id(donor, '')]['shared']['traits'][0]['text'] = 'later mark'
         planner.resolve_body_references(state['cards'], state['cards'])
@@ -958,10 +957,14 @@ class TwoTurnAnalysis(unittest.TestCase):
 
         before = appearance('阿青')
         edit('小林', 'rename', 'F1', name='原身')
+        self.assertEqual(appearance('阿青'), before)
         edit('小林', 'trait', 'F1', value='later mark')
+        self.assertIn('later mark', appearance('阿青'))
+        snapshot = appearance('阿青')
         edit('小林', 'delete', 'F1', assignments=[])
         self.assertNotIn('F1', state['cards']['小林']['form_tree']['forms'])
-        self.assertEqual(appearance('阿青'), before)
+        self.assertNotIn('body_reference', state['cards']['阿青']['form_tree']['forms']['F2'])
+        self.assertEqual(appearance('阿青'), snapshot)
         child = edit('阿青', 'add', 'F2', name='新形态')
         card = state['cards']['阿青']
         self.assertIn('scar', planner.card_appearance(planner.card_for_version(card, child)))

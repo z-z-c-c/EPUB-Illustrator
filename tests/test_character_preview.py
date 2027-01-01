@@ -36,6 +36,19 @@ class CharacterPreviewTests(unittest.TestCase):
         self.assertEqual(self.closet, original['wardrobe'])
         self.assertNotIn('override', self.card)
 
+    def test_one_armed_preview_preserves_traits_without_assuming_paired_limbs(self):
+        for mode, trait, framing in [('english_only', 'only one arm', 'entire silhouette in frame'),
+                                     ('prefer_zh', '仅有右臂', '全身轮廓完整入镜')]:
+            self.body['appearance']['traits'] = [trait]
+            for view in app.PREVIEW_VIEWS:
+                with self.subTest(mode=mode, view=view):
+                    self.body['view'] = view
+                    settings = dict(app.DEFAULTS, prompt_language=mode, translate_features=False)
+                    result = app.preview_candidate(settings, self.card, self.body)
+                    self.assertIn(trait, result['positive'])
+                    self.assertIn(framing, result['positive'])
+                    self.assertNotRegex(result['positive'], r'\barms\b|both feet|双臂|双脚')
+
     def test_auto_outfit_without_wardrobe(self):
         self.body.pop('wardrobe')
         self.body['look'] = 'auto'
@@ -80,7 +93,7 @@ class CharacterPreviewTests(unittest.TestCase):
         self.assertIn('view from the left', self.candidate()['positive'])
         self.body['body_preview'] = False
         standard = self.candidate()
-        self.assertIn('both feet', standard['positive'])
+        self.assertIn('entire silhouette in frame', standard['positive'])
         self.assertNotIn('preview_size', standard)
 
     def test_group_preview_uses_the_unsaved_subject_kind(self):

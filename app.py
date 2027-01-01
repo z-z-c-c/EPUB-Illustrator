@@ -156,6 +156,12 @@ def read(folder, filename='project.json'):
             return updated
         if 'form_tree_version' in state and not state.get('local_clothing_settings'):
             project_upgrade.localize_clothing_settings(state)
+        cards = state.get('cards', {})
+        linked = {key for key, card in cards.items()
+                  if any(node.get('body_pinned') or 'body_trait_ids' in node
+                         for node in card.get('form_tree', {}).get('forms', {}).values())}
+        if linked:
+            tree_cards.sync_bodies(cards, linked)
         return state
 
 
@@ -2203,11 +2209,11 @@ def preview_candidate(settings, card, body, *, translate=None):
         negative = 'duplicate subject, lineup, multiple views, split screen, cropped silhouette, text'
     else:
         positive = ('solo, exactly one person standing alone, centered full-body portrait, '
-                    f'{PREVIEW_VIEWS[view]}, standing upright, arms relaxed at sides, '
-                    'single figure filling 85% of the frame height, entire head and both feet visible, '
+                    f'{PREVIEW_VIEWS[view]}, natural standing pose suited to the described anatomy, '
+                    'single figure filling 85% of the frame height, entire silhouette in frame, '
                     'plain light background, soft studio lighting')
         negative = ('multiple people, duplicate character, lineup, multiple views, character sheet, '
-                    'split screen, cropped head, cropped feet, text')
+                    'split screen, cropped silhouette, text')
     if lang.chinese(settings):
         direction = {'front': '正面', 'left': '面向画面左侧的正侧面', 'right': '面向画面右侧的正侧面',
                      'back': '背面，背对镜头，不露脸'}[view]
@@ -2218,8 +2224,8 @@ def preview_candidate(settings, card, body, *, translate=None):
             positive = f'远景，{direction}，单一主体，全貌完整入镜，轮廓清晰无遮挡，姿势和比例自然，中性背景，柔和散射光'
             negative = '重复主体，列队，多视图，分屏，轮廓裁切，文字'
         else:
-            positive = f'单人居中全身像，{direction}，自然站立，双臂自然下垂，人物占画面高度的85%，头部和双脚完整入镜，浅色纯背景，柔和影棚光'
-            negative = '多人，重复角色，列队，多视图，分屏，角色设定表，头部或脚部裁切，文字'
+            positive = f'单人居中全身像，{direction}，站姿自然，符合角色的身体结构，人物占画面高度的85%，全身轮廓完整入镜，浅色纯背景，柔和影棚光'
+            negative = '多人，重复角色，列队，多视图，分屏，角色设定表，人物轮廓裁切，文字'
     scene = {
         'cast': [key],
         # Leave people unset so compose appends one appearance without a numbered cast label.
@@ -3407,6 +3413,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def edit_cards(self, state, changes):
         cards = state['cards']
+        previous = cards.copy()
         if not isinstance(changes, dict) or changes.keys() - cards.keys():
             raise ValueError('包含未知角色或角色卡格式无效。')
         changed = set()
@@ -3415,7 +3422,7 @@ class Handler(BaseHTTPRequestHandler):
             if not isinstance(change, dict):
                 raise ValueError(f'{card["name"]}：角色卡格式无效。')
             if card.get('form_tree'):
-                if change and tree_editor.commit(state, key, change):
+                if change and tree_editor.commit(state, key, change, sync=False):
                     changed.add(key)
                 continue
             subject_kind = change.get('subject_kind', card.get('subject_kind', 'individual'))
@@ -3481,6 +3488,9 @@ class Handler(BaseHTTPRequestHandler):
                                         if field not in previous_profile or original[field] != value}
             if set_card_subject_kind(state, key, subject_kind):
                 changed.add(key)
+        if changed:
+            # Validate all submitted drafts against their original stamps before updating dependents.
+            changed.update(tree_cards.save_body_edits(cards, previous, changed))
         return changed
 
     def edit_paused_cards(self, state, body):

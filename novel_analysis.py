@@ -31,7 +31,10 @@ Dialogue "I" cannot establish viewpoint. Use novel-language names, never pronoun
 "appearance":"visual evidence","clothes":[{"group":"top","prompt":"white linen shirt"}]}].
 """
 
-INHERITANCE_RULE = "按最小有效继承差异选择父节点，自行决定加深树或扩展分支。"
+INHERITANCE_RULE = (
+    "按最小有效继承差异加深树、扩展分支或独立建根。先据原文确定外貌，再比较各父节点。"
+    "沿用计0，增改删每项计1。最低成本不低于全部特征数时独立建根。"
+)
 
 
 FORMS = """
@@ -51,6 +54,7 @@ Distinguish partial and full changes,
 marks, lost wings, stages of scales and eye changes. Clothing, occlusion, shared features, time passing
 or silence do not establish a change or recovery. Keep identity separate from the visible body in swaps,
 possession and reincarnation. Include each original body before swaps or injury. For a borrowed body
+or an independent clone matching its source form,
 use a root with parent_id:null and body_reference:{"character_id":"C2","form_id":"F1"} for its actual source
 version. Never leak later changes into earlier forms. Include referenced designs even without scenes.
 

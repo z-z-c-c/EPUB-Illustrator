@@ -1,6 +1,6 @@
 """Materialize verified designs, then project them for the existing editor and renderer."""
 from copy import deepcopy
-from uuid import uuid4
+from uuid import NAMESPACE_OID, uuid4, uuid5
 
 import form_inheritance
 import wardrobe
@@ -13,8 +13,12 @@ For characters with form_templates replace the example single profile and return
 Use exactly the supplied template IDs. For each ID return the complete single-body profile described
 above. No topology changes here. Each template is a drawable form, including parents. Trees share
 compatible physical traits and clothing. Inherit by body similarity, never chronology: a werewolf
-following a half-dragon need not inherit its horns. Reuse unchanged phrases exactly. Each child
-inherits parent traits unless explicitly removed. List lost traits verbatim in removed_traits.
+following a half-dragon need not inherit its horns.
+If a feature looks the same or nearly the same, inherit it and reuse the parent's effective wording
+exactly. Override it only when the text supports a meaningful visual change. Rephrasing or embellishing
+an inherited feature creates an unnecessary override that prevents later edits to the parent's feature
+from reaching the child and its descendants.
+Each child inherits parent traits unless explicitly removed. List lost traits verbatim in removed_traits.
 For a replacement use trait_overrides:{"exact inherited phrase":"replacement phrase"}.
 Put features exclusive to this node in private_traits (array of strings); never pass them to descendants.
 Use "not applicable" to disable a fixed feature. Do not leak later changes into earlier forms.
@@ -232,53 +236,238 @@ def project(card, only=None):
         group['forms'][version] = change
 
 
-def pin_bodies(cards, keys):
-    """Read from the exact donor snapshot, even when donors were generated in later batches."""
+def linked_cards(cards, keys):
+    """Include indirect borrowers when comparing render inputs for a batch of edits."""
+    linked = set(keys)
+    while True:
+        more = {key for key, card in cards.items() if key not in linked
+                and any(node.get('body_reference', {}).get('character_id') in linked
+                        for node in card.get('form_tree', {}).get('forms', {}).values())}
+        if not more:
+            return linked
+        linked.update(more)
+
+
+def edit_scope(cards, keys):
+    """A field edited through a reference can change its donor and every other borrower."""
+    scope = set(keys)
+    pending = list(scope)
+    for key in pending:
+        for node in cards[key].get('form_tree', {}).get('forms', {}).values():
+            donor = node.get('body_reference', {}).get('character_id')
+            if donor in cards and donor not in scope:
+                pending.append(donor)
+                scope.add(donor)
+    return linked_cards(cards, scope)
+
+
+def _values(node):
+    return {**node.get('fields', {}), **node.get('shared_traits', {}),
+            **{r['id']: r['text'] for r in node.get('private_traits', [])},
+            **{k: node.get(k) for k in ('subject_kind', 'form_kind')}}
+
+
+def keep_local_edits(previous, node):
+    """Preserve customizations made before references supported write-through edits."""
+    before, after = _values(previous), _values(node)
+    local = set(node.get('body_local', ()))
+    local.update(k for k in before.keys() | after.keys() if before.get(k) != after.get(k))
+    if local:
+        node['body_local'] = sorted(local)
+
+
+def _write_trait(tree, fid, key, before, after):
+    if key in ('subject_kind', 'form_kind'):
+        data = tree.dump()
+        data['forms'][fid][key] = after
+        return FormTree(data)
+    if key in FIELDS:
+        if after is None:
+            return tree.edit(fid, 'fields', key, 'inherit')
+        return tree.edit(fid, 'fields', key, after['mode'], after.get('value'))
+    if after is None:
+        return tree.remove_trait(fid, key)
+    private = isinstance(after, str)
+    value = after if private else after.get('value')
+    if before is None:
+        return tree.add_trait(fid, value, private=private, trait_id=key)
+    if private != isinstance(before, str):
+        tree = tree.convert_trait(fid, key, private=private)
+    if private:
+        return tree.edit(fid, 'private_traits', key, 'set', value)
+    return tree.edit(fid, 'shared_traits', key, after['mode'], value)
+
+
+def _write_through(writable, key, target, field, start, end):
+    """Follow stable trait IDs to the defining node, including chained references."""
+    while True:
+        root = writable(key)['forms'][target]
+        ref = root.get('body_reference')
+        if not ref:
+            return
+        key, target = ref['character_id'], ref['form_id']
+        data = writable(key)
+        if target not in data['forms']:
+            return  # Deleted in this batch. Keep the edited snapshot.
+        legacy = field in root.get('body_local', [])
+        if legacy:
+            root['body_local'].remove(field)
+        if field not in FIELDS and field not in ('subject_kind', 'form_kind'):
+            mapping = root['body_trait_ids']
+            source = next((src for src, local in mapping.items() if local == field), None)
+            if source is None:
+                if end is None:
+                    return
+                source = uuid4().hex
+                mapping[source] = field
+                start = None
+            field = source
+        tree = FormTree(data)
+        section = 'fields' if field in FIELDS else 'shared_traits'
+        entry = tree.resolve(target)[section].get(field)
+        if entry:
+            target = entry['source']
+        if data['forms'][target].get('body_reference'):
+            continue
+        current = _values(data['forms'][target]).get(field)
+        if current == end:
+            return
+        if legacy:
+            start = current
+        if current != start:
+            raise ValueError('同一来源特征被同时修改，请统一后保存。')
+        result = _write_trait(tree, target, field, start, end)
+        data.update(result.dump())
+        return
+
+
+def save_body_edits(cards, previous, changed):
+    """Apply only edited slots after all drafts have committed, then refresh projections."""
+    updates = {}
+
+    def writable(key):
+        if key not in updates:
+            updates[key] = deepcopy(cards[key])
+        return updates[key]['form_tree']
+
+    for owner in changed:
+        old = previous[owner].get('form_tree', {}).get('forms', {})
+        for fid, node in cards[owner].get('form_tree', {}).get('forms', {}).items():
+            if fid not in old or 'body_trait_ids' not in node or not node.get('body_reference'):
+                continue
+            before, after = _values(old[fid]), _values(node)
+            for trait in before.keys() | after.keys():
+                start, end = before.get(trait), after.get(trait)
+                if start == end:
+                    continue
+                _write_through(writable, owner, fid, trait, start, end)
+    for key, card in updates.items():
+        data = card['form_tree']
+        if data != cards[key]['form_tree']:
+            data['revision'] = cards[key]['form_tree']['revision'] + 1
+            project(card)
+    combined = {**cards, **updates}
+    affected = sync_bodies(combined, linked_cards(combined, changed | updates.keys()))
+    modified = affected | {k for k in updates if combined[k] != cards[k]}
+    cards.update({k: combined[k] for k in modified})
+    return modified
+
+
+def _match_slots(node, source):
+    """Match pre-existing child overrides once. Later edits use IDs, including renamed traits."""
+    by_text = {row.get('value'): key for key, row in node.get('shared_traits', {}).items()}
+    by_text.update({row['text']: row['id'] for row in node.get('private_traits', [])})
+    ids = {}
+    for key, row in source['shared_traits'].items():
+        if row.get('value') in by_text:
+            ids[key] = by_text.pop(row.get('value'))
+    for row in source['private_traits']:
+        if row['text'] in by_text:
+            ids[row['id']] = by_text.pop(row['text'])
+    return ids
+
+
+def _refresh_root(data, fid, source):
+    node = data['forms'][fid]
+    ids = node['body_trait_ids']
+    local = set(node.get('body_local', ()))
+
+    def slot(key):
+        if key not in ids:
+            ids[key] = uuid5(NAMESPACE_OID, f"{data['character_id']}:{fid}:{key}").hex
+        return ids[key]
+
+    for field in ('subject_kind', 'form_kind'):
+        if field not in local:
+            node[field] = source[field]
+    for section in ('fields', 'shared_traits'):
+        values = {}
+        for key, row in source[section].items():
+            target = key if section == 'fields' else slot(key)
+            if target not in local:
+                values[target] = {k: v for k, v in row.items() if k != 'source'}
+        previous = node.get(section, {})
+        values.update({k: v for k, v in previous.items() if k in local})
+        if section == 'shared_traits' and previous.keys() - values.keys():
+            # A child that overrode the deleted slot now owns its definition.
+            tree = FormTree(data)
+            for removed in previous.keys() - values.keys():
+                tree._remove_local(data['forms'], fid, removed)
+        node[section] = values
+    private = [dict(row, id=slot(row['id'])) for row in source['private_traits']
+               if slot(row['id']) not in local]
+    private.extend(row for row in node.get('private_traits', []) if row['id'] in local)
+    node['private_traits'] = private
+
+
+def sync_bodies(cards, keys):
+    """Refresh the editor/renderer projections in dependency order, keeping wardrobes local."""
     waiting = {(key, fid) for key in keys for fid, node in cards[key].get('form_tree', {}).get('forms', {}).items()
-               if node.get('body_reference') and not node.get('body_pinned')}
+               if node.get('body_reference')}
     updates = {key: deepcopy(cards[key]) for key in {owner for owner, _ in waiting}}
-    roots = {key: {fid for owner, fid in waiting if owner == key} for key in updates}
     while waiting:
         before = len(waiting)
         for key, fid in list(waiting):
-            node = updates[key]['form_tree']['forms'][fid]
+            card = updates[key]
+            data = card['form_tree']
+            node = data['forms'][fid]
             body = node['body_reference']
             donor, src = body['character_id'], body['form_id']
-            data = updates.get(donor, cards.get(donor, {})).get('form_tree', {})
-            if src not in data.get('forms', {}):
-                raise ValueError('借身来源形态不存在。')
+            donor_card = updates.get(donor, cards.get(donor, {}))
+            donor_tree = donor_card.get('form_tree', {})
+            if src not in donor_tree.get('forms', {}):
+                if 'body_trait_ids' not in node and not node.get('body_pinned'):
+                    raise ValueError('外貌引用来源形态不存在。')
+                # The materialized values become a standalone snapshot on source deletion.
+                for field in ('body_reference', 'body_pinned', 'body_trait_ids', 'body_local'):
+                    node.pop(field, None)
+                waiting.remove((key, fid))
+                continue
             current = src
             while current and (donor, current) not in waiting:
-                current = data['forms'][current]['parent_id']
+                current = donor_tree['forms'][current]['parent_id']
             if current:
                 continue
-            source = FormTree(data).resolve(src)
-            for field in ('subject_kind', 'form_kind', 'clothing_policy'):
-                node[field] = source[field]
-            node['fields'] = {k: {a: b for a, b in v.items() if a != 'source'}
-                              for k, v in source['fields'].items()}
-            ids = {v.get('value'): k for k, v in node['shared_traits'].items() if v['mode'] == 'set'}
-            node['shared_traits'] = {ids.get(v.get('value'), uuid4().hex):
-                                     {a: b for a, b in v.items() if a != 'source'}
-                                     for v in source['shared_traits'].values()}
-            node['private_traits'] = [dict(row, id=uuid4().hex) for row in source['private_traits']]
-            node['body_pinned'] = True
+            source = FormTree(donor_tree).resolve(src)
+            if 'body_trait_ids' not in node:
+                original = card.get('initial_form_tree', {}).get('forms', {}).get(fid)
+                baseline = source
+                if node.pop('body_pinned', False) and original:
+                    keep_local_edits(original, node)
+                    first = donor_card.get('initial_form_tree', {})
+                    if src in first.get('forms', {}):
+                        baseline = FormTree(first).resolve(src)
+                node['body_trait_ids'] = _match_slots(original or node, baseline)
+                node.setdefault('clothing_policy', source['clothing_policy'])
+            _refresh_root(data, fid, source)
             waiting.remove((key, fid))
         if before == len(waiting):
             raise ValueError('借身来源循环。')
+    changed = {}
     for key, card in updates.items():
-        if 'initial_form_tree' in card:
-            new_ids = roots[key]
-            tree = FormTree(card['form_tree'])
-            queue = list(new_ids)
-            for fid in queue:
-                queue.extend(tree.children(fid))
-            new_ids.update(queue)
-            for group in card['form_groups'].values():
-                for fid in new_ids:
-                    group['forms'].pop(card['form_tree']['forms'][fid]['ref'], None)
-            card['form_groups'] = {k: g for k, g in card['form_groups'].items() if g['forms']}
-            project(card, only=new_ids)
-        else:
+        if card['form_tree'] != cards[key]['form_tree']:
+            card['form_tree']['revision'] += 1
             project(card)
-    cards.update(updates)
+            changed[key] = card
+    cards.update(changed)
+    return set(changed)

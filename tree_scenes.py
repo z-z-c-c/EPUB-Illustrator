@@ -143,6 +143,7 @@ def affected_scenes(state, changes, edit, forced=()):
     if not isinstance(changes, dict):
         raise ValueError('角色卡修改格式无效。')
     keys = {k for k in changes if state['cards'].get(k, {}).get('form_tree')}
+    keys = tree_cards.edit_scope(state['cards'], keys)
     before = render_inputs(state, keys)
     changed = edit(state, changes)
     after = render_inputs(state, keys)
@@ -226,6 +227,11 @@ class _Graft:
                                      for k, v in node.get('shared_traits', {}).items()}
             for trait in node.get('private_traits', []):
                 trait['id'] = self.traits.setdefault(trait['id'], uuid4().hex)
+            if 'body_trait_ids' in node:
+                node['body_trait_ids'] = {src: self.traits.setdefault(local, uuid4().hex)
+                                          for src, local in node['body_trait_ids'].items()}
+            if 'body_local' in node:
+                node['body_local'] = [self.traits.get(k, k) for k in node['body_local']]
             for span in node.get('intervals', []):
                 if span.get('interval_id'):
                     span['interval_id'] = self.intervals.setdefault(span['interval_id'], uuid4().hex)
@@ -329,7 +335,7 @@ def merge(state, source, target):
             initial.setdefault(scene['id'], {})[dest] = graft.form(saved) if saved else row['analyzed_form_id']
             graft.move_look(patch, dest)
         patches.append(patch)
-    # Borrowed appearances are pinned copies. Only their source links move.
+    # Both form and trait IDs move with the donor.
     for owner, card in cards.items():
         if owner in (source, target):
             continue
@@ -338,6 +344,9 @@ def merge(state, source, target):
                 body = node.get('body_reference')
                 if body and body['character_id'] == source:
                     body.update(character_id=target, form_id=graft.form(body['form_id']))
+                    if 'body_trait_ids' in node:
+                        node['body_trait_ids'] = {graft.traits.get(k, k): v
+                                                  for k, v in node['body_trait_ids'].items()}
     cards[target] = kept
     del cards[source]
     for scene, patch in zip(scenes, patches):

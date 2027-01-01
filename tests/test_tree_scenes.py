@@ -149,6 +149,37 @@ class TreeScenesTests(TestCase):
         self.assertEqual(self.scene['card_revision'], 1)
         self.assertNotIn('card_revision', self.state['scenes'][1])
 
+    def test_clone_chain_writes_back_to_source(self):
+        for owner, donor, source in [('B', 'C', 'F2'), ('A', 'B', 'F1')]:
+            card = self.cards[owner] = example()['cards']['C']
+            card.pop('initial_form_tree')
+            card['independent_clone'] = True
+            card['form_tree']['character_id'] = owner
+            card['form_tree']['forms']['F1']['body_reference'] = dict(character_id=donor, form_id=source)
+        tree_cards.sync_bodies(self.cards, self.cards)
+        self.state['scenes'].append(dict(id='copy', cast=['A'], title='分身', anchor='c1p2',
+                                         chapter=0, active=True, candidates=[], cast_versions={'A': ''}))
+        tree_scenes.bind_new(self.state['scenes'], self.cards)
+        self.assertFalse(planner.card_for_version(self.cards['A'], '')['wardrobe']['enabled'])
+        view = tree_editor.describe(self.state, 'B')
+        source = view['tree']['forms']['F1']['body_source']
+        self.assertEqual(source['form'], self.cards['C']['form_tree']['forms']['F2']['name'])
+        local = tree_editor.request(self.state, dict(character='B', stamp=view['stamp'],
+                                    op=dict(action='edit', id='F1', section='fields', trait='hair_color',
+                                            mode='set', value='blue hair')))
+        edits = change(self.state, action='trait', id='F2', value='silver horns')
+        edits['B'] = {k: local[k] for k in ('stamp', 'draft')}
+        self.assertEqual(tree_scenes.affected_scenes(self.state, edits, self.handler.edit_cards), ['S', 'copy'])
+        self.assertFalse(tree_cards.sync_bodies(self.cards, self.cards))
+        self.assertEqual(planner.card_for_version(self.cards['C'], 'dragon')['override']['colors']['hair_color'],
+                         'blue hair')
+        for owner in ('A', 'B'):
+            profile = planner.card_for_version(self.cards[owner], '')['override']
+            self.assertIn('silver horns', profile['traits'])
+            self.assertEqual(profile['colors']['hair_color'], 'blue hair')
+        edits = change(self.state, action='trait', id='F3', value='unrelated')
+        self.assertEqual(tree_scenes.affected_scenes(self.state, edits, self.handler.edit_cards), ['S'])
+
     def test_merge_remaps_both_positions_resources_and_manual_choices(self):
         card = self.cards['T'] = deepcopy(self.cards['C'])
         card.update(name='目标', initial_form_bindings={})

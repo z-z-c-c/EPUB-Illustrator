@@ -1825,8 +1825,8 @@ def apply_form_designs(card, designs):
 
 
 def resolve_body_references(cards, keys):
-    """Pin each borrowed body to its source version once, after all card batches exist."""
-    tree_cards.pin_bodies(cards, keys)
+    """Resolve fixed form references after all card batches exist."""
+    tree_cards.sync_bodies(cards, keys)
     for key in keys:
         card = cards[key]
         for version, reference in card.get('body_references', {}).items():

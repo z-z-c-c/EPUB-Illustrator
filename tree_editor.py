@@ -64,7 +64,7 @@ def _snapshot(state, key):
     return stamp, result
 
 
-def _view(draft, token=None):
+def _view(draft, cards, token=None):
     tree, scenes = draft.tree, draft.scenes
     data = tree.dump()
     forms = data['forms']
@@ -75,6 +75,12 @@ def _view(draft, token=None):
     # Accumulate unique scene IDs per definition, including branches with multiple slots.
     impacts = {}
     for fid, node in forms.items():
+        ref = node.get('body_reference')
+        if ref:
+            donor = cards.get(ref['character_id'], {})
+            source = donor.get('form_tree', {}).get('forms', {}).get(ref['form_id'], {})
+            node['body_source'] = dict(character=donor.get('name', ref['character_id']),
+                                       form=source.get('name', ref['form_id']))
         node['resolved'] = profile = tree.resolve(fid)
         node['scene_count'] = len(members[fid])
         info = tree.wardrobe(fid)
@@ -99,7 +105,7 @@ def _view(draft, token=None):
 
 def describe(state, key):
     stamp, scenes = _snapshot(state, key)
-    return _view(Draft(stamp, FormTree(state['cards'][key]['form_tree']), scenes, [], monotonic()))
+    return _view(Draft(stamp, FormTree(state['cards'][key]['form_tree']), scenes, [], monotonic()), state['cards'])
 
 
 def _load(state, key, body):
@@ -313,14 +319,14 @@ def request(state, body):
                         raise ValueError('不支持的衣柜预览。')
                     return _closet_preview(draft.tree, tree, scenes)
             if tree is draft.tree and scenes == draft.scenes:
-                return dict(_view(draft, body.get('draft')), focus=focus)
+                return dict(_view(draft, state['cards'], body.get('draft')), focus=focus)
             history.append((draft.tree, draft.scenes, op.get('id') or draft.tree.default))
     except (KeyError, TypeError, AttributeError) as error:
         raise ValueError('无效的形态编号、属性或分配。') from error
     now = monotonic()
     token = uuid4().hex
     updated = Draft(draft.stamp, tree, scenes, history[-2:], now)
-    view = dict(_view(updated, token), focus=focus)
+    view = dict(_view(updated, state['cards'], token), focus=focus)
     for old in list(_drafts):
         if old == body.get('draft') or now - _drafts[old].touched > 86400:
             del _drafts[old]
@@ -328,7 +334,7 @@ def request(state, body):
     return view
 
 
-def commit(state, key, change):
+def commit(state, key, change, *, sync=True):
     if change.keys() - {'draft', 'stamp', 'tag', 'closet'}:
         raise ValueError('请使用形态树编辑器修改该角色。')
     draft = _load(state, key, change)
@@ -419,7 +425,9 @@ def commit(state, key, change):
                 scene['hidden_wardrobe'][slot] = [remap.get(k, k) for k in hidden]
         if wardrobe.cast_slots(scene, cards) != wardrobe.cast_slots(previous, state['cards']):
             raise ValueError('主体类型变化会改变出镜位置数量，请先检查同幕多个位置的形态。')
-    state['cards'][key] = updated
+    if sync:
+        tree_cards.save_body_edits(cards, state['cards'], {key})
+    state['cards'].update(cards)
     for sid, patch in patches.items():
         saved[sid].update(patch)
     return True

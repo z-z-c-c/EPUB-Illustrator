@@ -8,43 +8,41 @@ from novel_analysis import CandidateAnalysis, INHERITANCE_RULE, label, rows, sta
 
 SCOPE = 'Record people appearing anywhere in the text and body donors.'
 
+BODY_RULE = """
+Borrowed bodies and identical clones: separate IDs, parent_id:null and
+body_reference:{"character_id":"C2","form_id":"F1"} to the exact source form.
+Keep offscreen donors. Mark clone observations independent_clone:true.
+"""
+
 FORMS = """
-Read ALL passages, including unillustrated endings. Report characters who appear, even without a
-selected scene, and required body donors. Keep observations for evidence. Use the same ID across
-characters, observations and cast. Reuse prior_characters[].id for known people.
+Read ALL passages including unillustrated endings. Use prior_characters[].id consistently across
+characters, observations and cast.
 "characters":[{"id":"C1","name":"name","aliases":[],"last_form_id":"F2","forms":[
 {"id":"F1","name":"human","parent_id":null,"appearance":"original appearance"},
 {"id":"F2","name":"winged","parent_id":"F1","appearance":"white wings"}]}]
-For each returning person start from their last_form_id unless the text indicates otherwise.
-Report last_form_id for the last persistent body as of the end of the text, even if the final
-appearance has no illustration. A flashback, dream, mirror, projection or passing mention does
-not by itself replace that state. Omit absent people. Omit last_form_id for reference-only donors.
-No dates or time spans. Do not infer recovery from silence, clothing, occlusion or elapsed time.
+Continue last_form_id unless contradicted. Report last_form_id for the final persistent body even offscreen,
+excluding transient dreams, flashbacks, reflections, projections and mentions. Omit absent people
+and omit last_form_id for reference-only donors. No time spans. Silence, clothing, occlusion and time
+cannot establish recovery.
 
-Return all forms for new or changed trees, including old forms. Unchanged trees may omit forms. New ordinary people default to F1.
-Keep IDs stable within each person. Change names or parents directly, insert intermediate nodes,
-or make separate roots. Use distinct sibling names. Omission never deletes history. To consolidate
-identical designs list old IDs in merged_ids on the surviving node. Keep coexisting bodies distinct.
-To reassign saved garments list their original_ids on the destination node.
+Return complete new/changed trees. Ordinary newcomers default to F1. Preserve IDs and omitted history.
+Edit names or parent_id directly, or insert nodes. Use distinct sibling names. List merged_ids for identical designs
+only (never coexisting bodies), original_ids for reassigned clothes on the destination form.
 """ + INHERITANCE_RULE + """
-Inherit by anatomy, age, scale and compatible traits and clothing, never by chronology. Distinguish
-partial and full transformations, marks, eye changes and injury. Keep the original body. A borrowed
-body is a root with body_reference:{"character_id":"C2","form_id":"F1"} pointing to the actual
-donor design. Keep consciousness distinct from borrowed bodies. Clear a body link with null.
-Give observations for visual evidence at their own paragraph anchors. Include form_id on each
-multi-form appearance observation and garment for the actual wearer. Example:
-{"id":"C1","name":"name","anchor":"c1p2","form_id":"F2","appearance":"white wings",
-"clothes":[{"group":"top","prompt":"linen shirt","form_id":"F2"}]}.
+Inherit by anatomy, age, scale and compatible traits and clothing, never chronology. Distinguish partial/full
+changes, marks, eyes and injuries. Keep original bodies.
+""" + BODY_RULE + """
+Preserve acting identity. Clear links with null. Cite each observation at its own anchor.
+Include form_id on each multi-form appearance observation and garment for its wearer.
 """
 
 SCENE_FORMS = """
-Bind every multi-form cast member at this specific moment via cast_versions:{"C1":"F2"}.
-Use the character's own form IDs. Single forms are automatic. Read the passage in context,
-including flashbacks. The final last_form_id is not a default for earlier scenes.
-For multiple visible bodies of ONE identity give simultaneous_forms:{"C1":[{"id":"F2"},{"id":"F1"}]}
-with the primary body first. Keep independent clones on separate IDs.
-You may add or revise characters using the same characters schema as turn 1. Return the complete
-tree for changes and update last_form_id when needed. Keep all other records by omission.
+Bind each multi-form actor by scene context (including flashbacks), never by batch end:
+cast_versions:{"C1":"F2"}. Single forms automatic. Multiple bodies of one identity, primary first:
+simultaneous_forms:{"C1":[{"id":"F2"},{"id":"F1"}]}. Keep independent clones separate.
+For additions or revisions use the turn 1 characters schema with complete changed trees.
+Update last_form_id as needed. Preserve omitted records.
+""" + INHERITANCE_RULE + BODY_RULE + """
 Supply form_id on additional observations and garments. To clarify clothing use clothing_assignments:
 [{"character_id":"C1","anchor":"c1p1","prompt":"exact garment prompt","form_id":"F1"}].
 """

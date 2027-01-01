@@ -316,7 +316,10 @@ function drawTreeCardEditor(key, card, allowRedraw) {
     const own = source === selected;
     const mark = element('span', undefined, 'tree-source');
     const origin = forms()[source];
-    const button = wardrobeButton((own ? '本形态 · ' : '来自 ') + origin.name, () => go(source));
+    const donor = origin.body_source;
+    const label = donor ? '来自 ' + donor.character + ' / ' + donor.form
+      : (own ? '本形态 · ' : '来自 ') + origin.name;
+    const button = wardrobeButton(label, () => go(source));
     button.style.setProperty('--tone', formHue(source));
     const [count, scenes, rendered] = origin.impact[section][trait];
     const tip = element('span', formPath(forms(), selected, source) + '\n影响 ' + count +
@@ -371,7 +374,7 @@ function drawTreeCardEditor(key, card, allowRedraw) {
       if (node.parent_id && (section === 'fields' || base)) {
         mode.append(new Option(base?.mode === 'na' ? '继承不适用' : '继承', 'inherit'));
       }
-      mode.append(new Option(base ? '重构' : '自有', 'set'), new Option('不适用', 'na'));
+      mode.append(new Option(node.body_source ? '引用' : base ? '重构' : '自有', 'set'), new Option('不适用', 'na'));
       mode.value = local ? entry.mode : node.parent_id ? 'inherit' : 'set';
       mode.onchange = () => {
         const choice = mode.value;
@@ -465,8 +468,9 @@ function drawTreeCardEditor(key, card, allowRedraw) {
     header.append(element('h3', node.name), add('重命名', 'rename', fid, node.name),
       add('新增子形态', 'add', fid), add('复制为独立根形态', 'copy', fid, node.name + ' 副本'), remove);
     content.replaceChildren(element('p', formPath(forms(), fid) + ' · ' + node.scene_count + ' 幕', 'eyebrow'), header);
-    if (node.body_reference) content.append(element('p', '借身快照 · ' +
-      node.body_reference.character_id + ' / ' + node.body_reference.form_id, 'hint'));
+    if (node.body_source) content.append(element('p', '外貌来源 · ' +
+      node.body_source.character + ' / ' + node.body_source.form +
+      '。在这里修改外貌，保存后会同步到来源形态和其他引用方。', 'hint'));
     const policies = element('div', undefined, 'field-row form-group-identity');
     const kind = element('select');
     kind.append(new Option('未判定', 'unknown'), new Option('人形生物', 'humanoid'), new Option('非人形生物', 'nonhumanoid'));
