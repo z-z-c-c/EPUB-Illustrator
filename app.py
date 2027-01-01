@@ -56,7 +56,7 @@ WORKER = ThreadPoolExecutor(max_workers=1)
 LOCK = threading.RLock()
 JOBS = {}
 PROJECT_DELETIONS = set()
-DEFAULTS = {'api_url': 'https://api.openai.com/v1', 'api_model': '',
+DEFAULTS = {'api_url': 'https://api.openai.com/v1', 'api_model': '', 'reasoning_effort': '',
             'hq_enabled': True, 'hq_url': scoring_client.DEFAULT_URL,
             'unload_comfy': True, 'unload_scorer': True,
             'comfy_url': 'http://127.0.0.1:8188', 'mode': 'book', 'target': 12, 'group_size': 3,
@@ -85,7 +85,8 @@ SCENE_OUTPUT_SETTINGS = ('limit_scene_output', 'scene_output_base_tokens', 'scen
 CARD_SETTINGS = ('card_concurrency', 'cards_per_batch')
 BATCH_CONCURRENCY_FIELDS = {'identity_audit': 'identity_concurrency', 'character_cards': 'card_concurrency'}
 IDENTITY_SETTINGS = ('identity_concurrency', 'identities_per_batch')
-REMEMBER_FIELDS = ('hq_enabled', 'hq_url', 'unload_comfy', 'unload_scorer', 'api_url', 'api_model', 'comfy_url', 'mode', 'target', 'group_size', 'candidate_count',
+TEXT_API_SETTINGS = ('api_url', 'api_model', 'reasoning_effort')
+REMEMBER_FIELDS = ('hq_enabled', 'hq_url', 'unload_comfy', 'unload_scorer', *TEXT_API_SETTINGS, 'comfy_url', 'mode', 'target', 'group_size', 'candidate_count',
                    'allow_empty_scenes', 'allow_appearance_versions', 'preferences', 'guide', 'guide_name',
                    'prompt_skill', 'prompt_format', 'prompt_language', 'translate_features', 'protected_terms',
                    'replace_plot_clothing', 'allow_model_clothing_exclusion',
@@ -270,8 +271,14 @@ def validate_scene_output_settings(settings):
     positive_integer(settings['scene_output_tokens_per_scene'], '首轮输出每幕开销')
 
 
+def validate_reasoning_effort(value):
+    if value not in ('', 'none', 'low', 'medium', 'high', 'max'):
+        raise ValueError('文本模型思考强度无效。')
+
+
 def clean_settings(value):
     settings = project_settings(value)
+    validate_reasoning_effort(settings['reasoning_effort'])
     lang.validate_settings(settings)
     if lang.chinese(settings) and 'positive_prefix' not in value:
         settings['positive_prefix'] = lang.ZH_PREFIX
@@ -1767,6 +1774,9 @@ def apply_prompt_settings(state, choices):
         raise ValueError('提示词设置格式无效。')
     check_language_lock(state['settings'], choices)
     settings = project_settings(state['settings'])
+    if 'reasoning_effort' in choices:
+        validate_reasoning_effort(choices['reasoning_effort'])
+        settings['reasoning_effort'] = choices['reasoning_effort']
     if 'prompt_concurrency_mode' in choices:
         settings['prompt_concurrency_mode'] = prompt_concurrency_mode(choices)
     if 'prompt_concurrency' in choices:
@@ -3092,7 +3102,7 @@ class Handler(BaseHTTPRequestHandler):
                     connection = body.get('settings', {})
                     settings = dict(state['settings'])
                     check_language_lock(settings, connection)
-                    for name in ('api_url', 'api_model', 'comfy_url', *SCENE_OUTPUT_SETTINGS,
+                    for name in (*TEXT_API_SETTINGS, 'comfy_url', *SCENE_OUTPUT_SETTINGS,
                                  *PROMPT_CONCURRENCY_SETTINGS, *ANALYSIS_SETTINGS, *CARD_SETTINGS, *IDENTITY_SETTINGS):
                         if name in connection:
                             settings[name] = connection[name]
@@ -3332,7 +3342,7 @@ class Handler(BaseHTTPRequestHandler):
             connection = body.get('settings', {})
             if not isinstance(connection, dict):
                 raise ValueError('文本 API 连接设置无效。')
-            config = {**settings, **{name: connection[name] for name in ('api_url', 'api_model') if name in connection}}
+            config = {**settings, **{name: connection[name] for name in TEXT_API_SETTINGS if name in connection}}
             api = TextAPI(clean_settings(config), body.get('key', '').strip() or os.environ.get('OPENAI_API_KEY', ''))
             pairs = lang.translate(api, values, settings, card['name'])
             added.update(self.cache_pairs(folder, body['character'], pairs))
@@ -3372,7 +3382,7 @@ class Handler(BaseHTTPRequestHandler):
             if not isinstance(connection, dict):
                 raise ValueError('文本 API 连接设置无效。')
             settings = clean_settings({**state['settings'], **{name: connection[name] for name in
-                                       ('api_url', 'api_model') if name in connection}})
+                                       TEXT_API_SETTINGS if name in connection}})
         saved = card.get('override') or {'traits': planner.original_card_traits(card), 'tag': ''}
         appearance = planner.card_override(body.get('appearance', saved), allow_empty_colors=bool(card.get('form_groups')))
         api = TextAPI(settings, key or os.environ.get('OPENAI_API_KEY', ''))

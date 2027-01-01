@@ -448,6 +448,7 @@ class TextAPI:
         self.url = url if url.endswith('/chat/completions') else url + '/chat/completions'
         self.local = urlsplit(url).hostname in {'127.0.0.1', 'localhost', '::1'}
         self.model = settings['api_model']
+        self.reasoning_effort = settings.get('reasoning_effort', '')
         self.key = key
         self.json_mode = True
         self.token_field = 'max_tokens'
@@ -555,6 +556,8 @@ class TextAPI:
         if self.check_cancel is not None:
             self.check_cancel()
         body = {'model': self.model, 'messages': messages}
+        if self.reasoning_effort:
+            body['reasoning_effort'] = self.reasoning_effort
         json_mode = self.json_mode
         if json_mode:
             body['response_format'] = {'type': 'json_object'}

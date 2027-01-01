@@ -9,7 +9,7 @@
 
 const $ = (id) => document.getElementById(id);
 const settingsForm = $('settings');
-const promptSettingFields = ['prompt_format', 'positive_prefix', 'positive_suffix', 'negative_prefix', 'negative_suffix'];
+const promptSettingFields = ['prompt_format', 'reasoning_effort', 'positive_prefix', 'positive_suffix', 'negative_prefix', 'negative_suffix'];
 const sceneOutputFields = ['scene_output_base_tokens', 'scene_output_tokens_per_scene'];
 const analysisBatchFields = ['analysis_batch_scene_limit', 'identity_concurrency', 'identities_per_batch',
   'card_concurrency', 'cards_per_batch'];
@@ -480,6 +480,7 @@ function draw(state, resetForm = false) {
     for (const name of analysisBatchFields) {
       form.elements[name].value = state.settings[name];
     }
+    form.elements.reasoning_effort.value = state.settings.reasoning_effort;
     setPromptConcurrency(form, state.settings);
     setSceneOutputFields(form, state.settings);
   }
@@ -3041,6 +3042,7 @@ function resumeSettings() {
   const form = $('resume-form');
   const settings = {
     api_url: $('resume-url').value, api_model: $('resume-model').value, comfy_url: $('resume-comfy').value,
+    reasoning_effort: form.elements.reasoning_effort.value,
     ...readPromptConcurrency(form),
     ...readSceneOutputFields(form),
   };

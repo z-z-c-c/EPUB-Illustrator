@@ -63,6 +63,14 @@
   </dialog>
   <template id="prompt-request-fields">
       <div class="field-row">
+        <label>文本模型思考强度<select name="reasoning_effort">
+          <option value="">模型默认</option>
+          <option value="none">关闭（none）</option>
+          <option value="low">低（low）</option>
+          <option value="medium">中（medium）</option>
+          <option value="high">高（high）</option>
+          <option value="max">最高（max）</option>
+        </select></label>
         <label>撰写提示词并发<select name="prompt_concurrency_mode">
           <option value="auto" selected>自动</option>
           <option value="manual">手动</option>
