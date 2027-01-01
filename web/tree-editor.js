@@ -300,9 +300,9 @@ function drawTreeCardEditor(key, card, allowRedraw) {
   const output = element('pre');
   function updatePreview() {
     const p = editor.readAppearance();
-    output.textContent = [p.tag, p.body_form, ...Object.values(p.colors).filter(v => !colorNotApplicable(v)),
-      ...p.traits].filter(Boolean).join(', ') || '还没有填写外貌';
+    showAppearancePrompt(output, card, p);
   }
+  editor.refreshPrompt = updatePreview;
   tag.oninput = updatePreview;
   const undo = wardrobeButton('撤销', () => {
     if (closetChange()) draw();
@@ -347,12 +347,13 @@ function drawTreeCardEditor(key, card, allowRedraw) {
       placeholder: na ? '不适用' + (original ? ' · ' + original : '') : '输入' + label});
     input.setAttribute('aria-label', label);
     const edit = {action: 'edit', id: fid, section, trait};
+    setFeatureField(input, card, value);
     let lastValue = value;
     input.onchange = input.onblur = () => {
-      const next = input.value.trim();
+      const next = readFeature(input);
       if (next === lastValue) return;
       if (!next) {
-        input.value = lastValue;
+        setFeatureField(input, card, lastValue);
         notice(ownShared || privateOnly ? '移除此特征请使用删除。' : '清空特征请使用继承或不适用。', true);
         return;
       }

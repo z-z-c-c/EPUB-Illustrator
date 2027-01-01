@@ -13,7 +13,7 @@ import app
 class ReadyCardsTest(unittest.TestCase):
     def test_save_then_rerender_one_scene(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(app, 'DATA', Path(tmp)):
-            state = app.create_project(b'Chapter one.', settings={}, source_format='txt')
+            state = app.create_project(b'Chapter one.', settings={'translate_features': False}, source_format='txt')
             folder = app.DATA / state['id']
             state.update(status='ready', operation='render_initial',
                          cards={'a': {'name': 'Alice', 'traits': ['blue hair']}},
@@ -54,7 +54,7 @@ class ReadyCardsTest(unittest.TestCase):
 
     def test_card_redraw_and_latest_batch_selection(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(app, 'DATA', Path(tmp)):
-            state = app.create_project(b'Chapter one.', settings={'candidate_count': 2}, source_format='txt')
+            state = app.create_project(b'Chapter one.', settings={'candidate_count': 2, 'translate_features': False}, source_format='txt')
             folder = app.DATA / state['id']
             state.update(status='ready', operation='idle',
                          cards={k: dict(name=k, traits=['blue hair']) for k in 'abc'})

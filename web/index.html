@@ -137,6 +137,7 @@
   <dialog id="prompt-dialog" class="panel" aria-labelledby="prompt-dialog-title">
     <form id="prompt-settings-form" class="form-section">
       <h2 id="prompt-dialog-title">提示词设置</h2>
+      <p id="locked-language" class="hint"></p>
       <div id="project-prompt-fields" class="prompt-fields"></div>
       <p class="hint">前后缀用于后续出图。剧情道具替换设置用于新提交的候选图。更改格式后，重绘时会重新生成提示词。更改 Skill 后，重绘时会更新由 AI 生成的提示词。</p>
       <div class="card-actions">
@@ -230,6 +231,26 @@
             <p id="allow-empty-scenes-help" class="hint">AI 明确声明留空的名额会从目标中扣除。未声明或声明无效的缺额会在角色卡页面显示，仅单形态项目可手动补提取。</p>
           </div>
           <label>每幕生成几张候选<input name="candidate_count" type="number" min="1" max="20" value="1" required></label>
+          <div class="language-settings">
+            <label>绘图模型语言
+              <select name="prompt_language" aria-describedby="language-help">
+                <option value="prefer_zh">中英兼容，优先中文</option>
+                <option value="prefer_en" selected>中英兼容，优先英文（推荐）</option>
+                <option value="english_only">纯英文</option>
+              </select>
+            </label>
+            <p class="hint" id="language-help"></p>
+            <div id="translation-options">
+              <label class="plot-replacement"><input type="checkbox" name="translate_features" checked>中文展示与自动翻译</label>
+              <p class="hint" id="translation-help"></p>
+              <details id="protected-options">
+                <summary>免翻译关键词（可选）</summary>
+                <label>每行一个，区分大小写<textarea name="protected_terms" maxlength="4000" rows="3" placeholder="填写需要原样保留的 LoRA 触发词"></textarea></label>
+                <p class="hint">人物标签、LoRA 引用、权重及工作流变量会自动保留。</p>
+              </details>
+            </div>
+            <p class="hint">开始分析后，本项目的语言和翻译设置将锁定。</p>
+          </div>
           <div id="initial-prompt-fields" class="prompt-fields"></div>
           <label>选场景和画面要求<textarea name="preferences" rows="4" placeholder="分析小说，整理角色卡与撰写提示词的AI将参考这里的要求"></textarea></label>
           <label>提示词指南 <span class="muted">可选 · MD / TXT</span>

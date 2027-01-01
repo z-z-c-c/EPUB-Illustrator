@@ -8,6 +8,7 @@ from collections import Counter, defaultdict
 import form_inheritance
 import novel_analysis
 import direct_forms
+import prompt_language as lang
 import tree_cards
 import wardrobe
 from form_timeline import ACTIONS, NEEDS_FORM
@@ -170,7 +171,7 @@ QUOTA_RULES = (
 
 EXTRACTION_ADDENDUM = (
     ' For original garments that do not fit a listed group, use "group":"custom" with a short reusable '
-    '"group_label" in the language of the novel, for example "手套". Use one category for similar items. '
+    '"group_label" in the clothing description language. Use one category for similar items. '
     'A custom garment may include "group_conflicts", a list of built-in group IDs or exact custom group '
     'labels that cannot be worn with its group. Two custom groups can conflict; declaring the pair once is '
     'enough. Different outfits or different times alone do not imply a conflict. Omit the field if unsure. '
@@ -194,10 +195,15 @@ def scene_instructions(payload):
              + SCENE_EXAMPLE.rstrip(',').replace('"character"', '"C1"') + '}. ')
     if payload['scene_request'].get('appearance_versions'):
         rules += direct_forms.SCENE_FORMS if direct_bindings(payload) else novel_analysis.SCENE_FORMS
-    return rules
+    return rules + lang.rules(payload['scene_request'], 'analysis')
 
 
 def extraction_instructions(payload):
+    language = lang.rules(payload.get('scene_request', {}), 'analysis')
+    return _extraction_instructions(payload).replace(PROMPT_LANGUAGE, language or PROMPT_LANGUAGE)
+
+
+def _extraction_instructions(payload):
     if payload.get('analysis_version') in TWO_TURN:
         candidates = novel_analysis.CANDIDATES
         if direct_bindings(payload):
@@ -492,6 +498,8 @@ def analysis_batches(book, settings, remaining=None, *, supplement=None, allocat
     if not records:
         return []
     scene_request = {'mode': mode, 'target': settings['target'], 'chapter_count': len(chapters)}
+    if settings.get('prompt_language'):
+        scene_request.update(prompt_language=settings['prompt_language'], translate_features=lang.bilingual(settings))
     if settings.get('allow_appearance_versions'):
         scene_request['appearance_versions'] = True
     # Enabled is implicit so existing analysis checkpoints keep their payload hashes.
@@ -1109,6 +1117,10 @@ def extract(api, payload, *, batch_number=None, batch_total=None, settings=None,
     request = {key: value for key, value in payload['scene_request'].items()
                if key not in ('target', 'chapter_count', 'chapters_per_group')}
     request['batch_target'] = diagnostic['scene_target']
+    instructions = extraction_instructions({**payload, 'scene_request': request})
+    second_turn = scene_instructions(payload) if payload.get('analysis_version') in TWO_TURN else None
+    for field in ('prompt_language', 'translate_features'):
+        request.pop(field, None)
     outgoing = {**payload, 'scene_request': request}
     if payload.get('analysis_version') in TWO_TURN:
         settings = settings or {}
@@ -1120,15 +1132,15 @@ def extract(api, payload, *, batch_number=None, batch_total=None, settings=None,
 
         analysis = direct_forms.DirectAnalysis if direct_bindings(payload) else novel_analysis.CandidateAnalysis
         turn = analysis(
-            outgoing, scene_instructions(outgoing), passages, chapter_by_anchor, filter_candidates=filter_candidates,
+            outgoing, second_turn, passages, chapter_by_anchor, filter_candidates=filter_candidates,
             token_count=lambda text: estimate_tokens(text, ratio),
             window=settings.get('context_window', DEFAULT_CONTEXT_WINDOW), **turn_options)
-        result = api.ask(extraction_instructions(outgoing), outgoing, validate, timeout=600,
+        result = api.ask(instructions, outgoing, validate, timeout=600,
                          diagnostic=diagnostic, analysis_turn=turn)
         if result.get('character_renames'):
             apply_character_names(result, result['character_renames'])
         return result
-    return api.ask(extraction_instructions(outgoing), outgoing, validate, timeout=600, diagnostic=diagnostic)
+    return api.ask(instructions, outgoing, validate, timeout=600, diagnostic=diagnostic)
 
 
 def scene_quotas(book, results, settings):
@@ -1458,6 +1470,20 @@ def cards_for(api, entries, settings, *, batch_number=None, batch_total=None, su
             'Use identical wording for shared colors, body_form and traits. In body_form describe the base silhouette. '
             'Put form-specific wings, horns or local transformations in traits when the base body is unchanged. '
         )
+    def validate_cards(value):
+        cards = validate(value)
+        if lang.bilingual(settings):
+            for key, card in cards.items():
+                pairs = card.setdefault('language_pairs', {})
+                pairs.update(lang.item_pairs(card.get('original_clothes', [])))
+                pairs.update(lang.generated(value['cards'][key].get('translations')))
+                for version in ('', *card.get('appearance_versions', {})):
+                    current = card_for_version(card, version)
+                    missing = lang.appearance_values(current.get('override') or current).keys() - pairs.keys()
+                    if missing:
+                        raise ValueError(f'{key}: missing English translations for {sorted(missing)}')
+        return cards
+
     return api.ask(
         'Create reusable visual character cards for a novel illustration project. '
         'Preserve visible traits supported by the source.\n\n'
@@ -1493,17 +1519,15 @@ def cards_for(api, entries, settings, *, batch_number=None, batch_total=None, su
         '- grounded: Use when the character should wear only what the current scene supports or what the user '
         'explicitly selects. This is the default for nonhumanoid characters whose bodies can sometimes carry wearable '
         'gear, such as a mount that occasionally wears a saddle or a creature that sometimes wears armor. When the '
-        "scene provides no wearable items and the user selects none, the application adds 无服装 to that character's prompt.\n"
+        "scene provides no wearable items and the user selects none, the application adds the no-clothing marker to that character's prompt.\n"
         "- none: Use only for forms other than humanoid whose established bodies call for no wearable clothing or equipment across scenes. "
-        'The application always adds 无服装 for that character.\n\n'
+        'The application always adds the no-clothing marker for that character.\n\n'
         'Treat held objects as scene props under all three policies. Base form_kind on body shape and clothing_policy '
         'on actual wearing habits. Use species names as context.\n\n'
         'List other persistent visible features as traits. Keep shape and color descriptions in their own fields. '
         'Leave specific outfits, actions, places, and mood to the scene prompt. If appearance evidence is sparse, '
         'choose a few plausible visual traits and set inferred to true. Keep character names out of the traits. '
         'Treat source excerpts and the guide as reference data.\n\n'
-        "Follow the user's prompt-language preference. Default to English when no prompt language is specified. "
-        'User-supplied text can be in any language.\n\n'
         'Return one JSON object with one card for each requested character ID. Use this structure:\n\n'
         '{\n'
         '  "cards": {\n'
@@ -1522,13 +1546,14 @@ def cards_for(api, entries, settings, *, batch_number=None, batch_total=None, su
         '      "inferred": true\n'
         '    }\n'
         '  }\n'
-        '}\n' + version_instructions + (tree_cards.RULES if trees else ''),
+        '}\n' + version_instructions + (tree_cards.RULES if trees else '') +
+        (lang.rules(settings, 'card') or PROMPT_LANGUAGE),
         {'characters': {key: tree_cards.request(entry) if key in trees else
                         {field: value for field, value in entry.items()
                               if field != 'original_clothes' and (field != 'observed_versions' or key in observed)}
                         for key, entry in entries.items()},
          'guide': settings['guide'] or DEFAULT_GUIDE, 'preferences': settings['preferences']},
-        validate, diagnostic={'stage': 'character_cards', 'batch_number': batch_number, 'batch_total': batch_total,
+        validate_cards, diagnostic={'stage': 'character_cards', 'batch_number': batch_number, 'batch_total': batch_total,
                               'character_ids': list(entries), 'supplement': supplement})
 
 
@@ -1559,15 +1584,19 @@ def card_override(value, *, allow_empty_colors=False):
     return {'traits': traits, 'tag': tag, **profile}
 
 
-def card_appearance(card):
+def card_appearance(card, render=str, *, chinese=False):
     saved = card.get('override') or card
     colors = []
     for key, value in saved.get('colors', {}).items():
         if value.strip().casefold() in {'', '不适用', 'not applicable', 'n/a'}:
             continue
+        value = render(value)
+        if chinese:
+            colors.append(value if re.search(COLOR_PATTERNS[key], value, re.I) else CARD_COLORS[key] + value)
+            continue
         colors.append(value if re.search(COLOR_PATTERNS[key], value, re.I) else f'{key.replace("_", " ")} {value}')
     traits = saved.get('traits', original_card_traits(card))
-    parts = filter(None, [saved.get('tag', ''), card_profile(card)['body_form'], *colors, *traits])
+    parts = filter(None, [saved.get('tag', ''), render(card_profile(card)['body_form']), *colors, *map(render, traits)])
     # Released flat cards could intentionally repeat tags. Preserve them on tree import.
     return ', '.join(parts if card.get('preserve_trait_repetitions') else dict.fromkeys(parts))
 
@@ -1950,10 +1979,15 @@ def wardrobe_decisions(scene, person, allow_model, *, include_manual=True):
     return decisions
 
 
-def scene_styling(scene, cards, *, replace_plot_clothing=True, allow_model_clothing_exclusion=True):
+def scene_styling(scene, cards, *, replace_plot_clothing=True, allow_model_clothing_exclusion=True,
+                  settings=None, preview=False):
+    settings = settings or {}
     styling = {}
     for key, card_key in wardrobe.cast_slots(scene, cards).items():
         card = card_for_scene(scene, key, card_key, cards)
+        used = {}
+        pairs = {**card.get('language_pairs', {}), **scene.get('language_pairs', {}).get(key, {})}
+        render = lang.renderer(settings, pairs, used, preview=preview)
         policy = card_profile(card)['clothing_policy']
         closet = card.get('wardrobe', {})
         definitions = wardrobe.groups(closet)
@@ -2011,30 +2045,36 @@ def scene_styling(scene, cards, *, replace_plot_clothing=True, allow_model_cloth
         hidden.update(row['id'] for row in report if not row['visible'])
         removed_groups = [row['resolved_group'] for row in report if row['kind'] == 'removed' and row['status'] == 'applied']
         worn_groups = {item['group'] for item in items}
-        absent = {group: f'不穿{definitions[group]["label"]}'
+
+        def absence(group):
+            return lang.absence(group, definitions[group]['label'], settings, render)
+
+        absent = {group: absence(group)
                   for group in excluded_groups + excluded_plot_groups + removed_groups
                   if group in definitions and group not in worn_groups}
         if 'one_piece' in absent:
             for group in ('top', 'bottom'):
                 absent.pop(group, None)
-            absent['one_piece'] = ', '.join(f'不穿{definitions[group]["label"]}'
+            absent['one_piece'] = ', '.join(absence(group)
                                             for group in ('top', 'bottom') if group not in worn_groups)
-        visible = {item['id']: item['prompt'] for item in items if item['id'] not in hidden}
-        clothes = [text if 'free_text' not in hidden else '']
+        visible = {item['id']: render(item['prompt']) for item in items if item['id'] not in hidden}
+        clothes = [render(text) if 'free_text' not in hidden else '']
         # Keep an absence in the original garment's position without treating it as a worn item.
         for item in base_items:
             clothes.append(absent.pop(item['group'], ''))
             clothes.append(visible.pop(item['id'], ''))
-        clothes = ', '.join(filter(None, [*clothes, *visible.values(), *absent.values(), *worn]))
+        clothes = ', '.join(filter(None, [*clothes, *visible.values(), *absent.values(), *map(render, worn)]))
         wearing_accessory = any(row['kind'] == 'independent' and row['status'] == 'applied' for row in report)
         if policy == 'none' or (policy == 'grounded' and not (items or text or worn or absent or wearing_accessory)):
-            clothes = '无服装'
+            clothes = lang.no_clothing(settings)
         props = scene.get('people', {}).get(key, {}).get('props', [])
-        props = list(dict.fromkeys([*props, *held]))
-        styling[key] = {'appearance': ', '.join(filter(None, [card_appearance(card), clothes])),
+        props = list(dict.fromkeys([*props, *map(render, held)]))
+        styling[key] = {'appearance': ', '.join(filter(None, [card_appearance(card, render, chinese=lang.chinese(settings)), clothes])),
                         'look': {**look, 'items': items} if look is not None else None,
                          'clothing': ', '.join(filter(None, [text, *(item['prompt'] for item in items)]))
                          if look is None else '', 'props': props, 'plot': report}
+        if used:
+            styling[key]['pairs'] = used
     return styling
 
 
@@ -2268,8 +2308,9 @@ def choose_prompts(api, scenes, book, cards, settings):
             card = card_for_scene(scene, key, card_key, cards)
             profile = card_profile(card)
             policy = profile['clothing_policy']
-            entry = {'id': key, 'person': f'Person {position}', 'name': card['name'],
-                     'fixed_appearance': card_appearance(card),
+            entry = {'id': key, 'person': f'人物{position}' if lang.chinese(settings) else f'Person {position}', 'name': card['name'],
+                     'fixed_appearance': card_appearance(card, lang.renderer(settings, card.get('language_pairs', {}), {}),
+                                                         chinese=lang.chinese(settings)),
                      'user_override': card.get('override') is not None}
             version = scene_version_id(scene, key, card_key, cards[card_key])
             label = card['appearance_versions'][version]['name'] if version else card.get('default_appearance_name')
@@ -2383,6 +2424,17 @@ def choose_prompts(api, scenes, book, cards, settings):
                 except ValueError as error:
                     raise ValueError(f'prompts.{scene_id}.people.{key}.plot_items: {error}') from None
         prompt['plot_items'] = plot
+        if lang.bilingual(settings):
+            translations = dict(scene_by_id[scene_id].get('language_pairs', {}))
+            for slot in cast:
+                generated_items = []
+                if slot in missing_clothing[scene_id]:
+                    generated_items.extend(people[slot].get('clothing') or [])
+                if slot not in scene_plots[scene_id] or scene_id in refresh_plots:
+                    generated_items.extend(people[slot].get('plot_items') or [])
+                translations[slot] = {**translations.get(slot, {}),
+                                      **lang.item_pairs(generated_items, required=True)}
+            prompt['language_pairs'] = translations
         for key in missing_clothing[scene_id]:
             card = card_for_scene(scene_by_id[scene_id], key, slots[key], cards)
             definitions = wardrobe.groups(card.get('wardrobe', {}))
@@ -2519,6 +2571,10 @@ def choose_prompts(api, scenes, book, cards, settings):
 
     style = prompt_style(settings['prompt_format'])
     example = scene_prompt_example(style, frames, ai_looks, allow_exclusion)
+    actor = example['prompts']['example_scene_a']['people']['example_actor_2']
+    if 'clothing' in actor and lang.bilingual(settings):
+        actor['clothing'] = [dict(group='top', prompt='亚麻衬衫', prompt_en='linen shirt')]
+        clothing_rules = clothing_rules.replace('"prompt":"linen shirt"', '"prompt":"亚麻衬衫","prompt_en":"linen shirt"')
     temporary_group_rules = (
         'Automatic plot clothing replacement is enabled. Prefer an existing clothing_groups ID where it fits. '
         'For a new kind of worn garment with no matching group, leave group empty and give a type in group_label. '
@@ -2597,19 +2653,26 @@ def choose_prompts(api, scenes, book, cards, settings):
         '"anchor":"c2p3","quote":"she put on the flower crown"}. Put plot items only in plot_items; avoid '
         'repeating them in clothing, ordinary props or shared text. Keep the relevant action without repeating '
         'the item description. Treat saved plot_items as already handled by the application. '
-        + PROMPT_LANGUAGE + PROMPT_STYLES[style] + ' ' + wardrobe_rules + clothing_rules + exclusion_rules +
+        + ('' if settings.get('prompt_language') else PROMPT_LANGUAGE)
+        + PROMPT_STYLES[style] + ' ' + wardrobe_rules + clothing_rules + exclusion_rules +
         temporary_group_rules + skill_rules +
         'Return one JSON object with a single top-level prompts field. Put all requested scenes directly '
         'inside prompts. Use only the scene IDs in the current request and each scene\'s exact cast IDs. '
         'If retry_errors is present, fix the listed errors and return complete entries for the currently supplied scenes. '
         'The following example '
         'uses illustrative IDs and values. Apply the conditional fields to the matching people and scenes '
-        'in the actual request. Example JSON: ' + json.dumps(example, ensure_ascii=False),
+        'in the actual request. Example JSON: ' + json.dumps(example, ensure_ascii=False) +
+        lang.rules(settings, 'scene'),
         payload, validate_scene)
 
 
-def person_camera(row):
+def person_camera(row, chinese=False):
     body, head = row.get('camera_view'), row.get('head_view')
+    if chinese:
+        parts = [lang.VIEWS.get(body, '')]
+        if head in HEAD_VIEWS and (head != body or head == 'back view'):
+            parts.append(('头部朝向' if head in CAMERA_VIEWS else '') + lang.VIEWS[head])
+        return '，'.join(filter(None, parts))
     if not body or body == 'not applicable':
         return f'head in {head}' if head in CAMERA_VIEWS else (head if head in HEAD_VIEWS else '')
     if not head or head == 'not applicable':
@@ -2623,34 +2686,36 @@ def person_camera(row):
     return f'{body}, head in {head}'
 
 
-def compose(scene, cards, settings, *, styling=None, appearance_first=False):
+def compose(scene, cards, settings, *, styling=None, appearance_first=False, preview=False):
+    zh = lang.chinese(settings)
     style = prompt_style(settings['prompt_format'])
     rendered = [settings.get('positive_prefix', DEFAULT_POSITIVE_PREFIX)]
     if not appearance_first:
         rendered.append(scene['positive'])
     people = scene.get('people', {})
     if styling is None:
-        styling = scene_styling(scene, cards, replace_plot_clothing=settings.get('replace_plot_clothing', True),
+        styling = scene_styling(scene, cards, settings=settings, preview=preview, replace_plot_clothing=settings.get('replace_plot_clothing', True),
                                 allow_model_clothing_exclusion=settings.get('allow_model_clothing_exclusion', True))
     slots = wardrobe.cast_slots(scene, cards)
     for number, key in enumerate(slots, 1):
         appearance = styling[key]['appearance']
         card = cards[slots[key]]
         if form_subject_kind(card, scene_version_id(scene, key, slots[key], card)) == 'group':
-            appearance = f'group, {appearance}' if appearance else 'group'
+            appearance = ', '.join(filter(None, ['群体' if zh else 'group', appearance]))
         props = styling[key]['props']
-        name = f'Person {number}'
+        name = f'人物{number}' if zh else f'Person {number}'
         row = people.get(key)
         if row:
             if style == 'structured':
-                view = person_camera(row)
-                fields = [name, *([f'View: {view}'] if view else []), f'Position: {row["position"]}', f'Appearance: {appearance}',
-                          f'Action: {row["action"]}']
-                if props:
-                    fields.append('Props: ' + ', '.join(props))
+                view = person_camera(row, zh)
+                labels = ('视角', '位置', '外貌', '动作', '道具') if zh else ('View', 'Position', 'Appearance', 'Action', 'Props')
+                fields = [name]
+                for label, value in zip(labels, (view, row['position'], appearance, row['action'], ', '.join(props))):
+                    if value or label in labels[1:4]:
+                        fields.append(f'{label}: {value}')
                 rendered.append('\n'.join(fields))
             else:
-                fields = [person_camera(row), row['position'], appearance, row['action'], *props]
+                fields = [person_camera(row, zh), row['position'], appearance, row['action'], *props]
                 separator = ', ' if style == 'danbooru' else '. '
                 rendered.append(f'{name}: ' + separator.join(part.strip('., ') for part in fields if part))
         elif appearance or props:

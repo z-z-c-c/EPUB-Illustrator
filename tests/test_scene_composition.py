@@ -11,7 +11,7 @@ import wardrobe
 
 class SceneCompositionTests(unittest.TestCase):
     def setUp(self):
-        self.settings = dict(app.DEFAULTS)
+        self.settings = dict(app.DEFAULTS, translate_features=False)
         self.colors = {'hair_color': 'white hair', 'eye_color': 'red eyes', 'skin_color': 'brown skin'}
         self.book = {'chapters': [{'title': '窗边', 'paragraphs': [
             {'id': 'c1p1', 'text': '深夜，她在窗边脱下外套，将它搭在椅背上，然后戴上帽子。'}]}]}
@@ -45,7 +45,7 @@ class SceneCompositionTests(unittest.TestCase):
         self.assertIn('Person 1: side view, on the left, heavy four-legged beast', first)
         self.assertIn('iron armor, leaps ahead', first)
         self.assertIn('Person 2: side view, on the right, heavy four-legged beast', second)
-        self.assertIn('无服装, turns away', second)
+        self.assertIn('no clothing, turns away', second)
         self.assertNotIn('iron armor', second)
 
         second_slot = list(wardrobe.cast_slots(scene))[1]
@@ -56,7 +56,7 @@ class SceneCompositionTests(unittest.TestCase):
         cards['beast']['clothing_policy'] = 'none'
         scene['plot_items'][second_slot] = [{'id': 'ax', 'kind': 'held', 'prompt': 'iron poleaxe'}]
         positive, _ = planner.compose(scene, cards, self.settings)
-        self.assertEqual(positive.count('无服装'), 2)
+        self.assertEqual(positive.count('no clothing'), 2)
         self.assertNotIn('iron armor', positive)
         self.assertIn('turns away, iron poleaxe', positive)
 
@@ -176,7 +176,7 @@ class SceneCompositionTests(unittest.TestCase):
         self.assertEqual(dragon_frame['appearance_version'], '巨龙形态')
         self.assertEqual(dragon_frame['clothing_policy'], 'none')
         self.assertIn('massive four-legged dragon', dragon_frame['fixed_appearance'])
-        self.assertIn('无服装', planner.scene_styling(scenes[1], cards)['洛特']['appearance'])
+        self.assertIn('no clothing', planner.scene_styling(scenes[1], cards, settings=self.settings)['洛特']['appearance'])
 
         state = {'cards': cards, 'scenes': scenes, 'operation': 'review_cards'}
         historical = {'positive': 'massive four-legged dragon'}
@@ -188,7 +188,7 @@ class SceneCompositionTests(unittest.TestCase):
                                                                     'scene_ids': [scenes[0]['id']]})
         affected = app.change_appearance_version(state, '洛特', '龙形', {'delete': True, 'replacement': '少年'})
         self.assertEqual(affected, 1)
-        self.assertIn('slender child silhouette', planner.scene_styling(scenes[1], cards)['洛特']['appearance'])
+        self.assertIn('slender child silhouette', planner.scene_styling(scenes[1], cards, settings=self.settings)['洛特']['appearance'])
         self.assertEqual(scenes[1]['candidates'][0], {'positive': 'massive four-legged dragon'})
         app.change_appearance_version(state, '洛特', '', {'delete': True, 'replacement': '少年'})
         self.assertEqual(cards['洛特']['default_appearance_name'], '少年时期')
@@ -245,7 +245,7 @@ class SceneCompositionTests(unittest.TestCase):
         for excluded in ('short silhouette', 'curved black horns', 'red eyes', 'brown skin', 'ceremonial cloak'):
             self.assertNotIn(excluded, enhanced)
         self.assertIn('giant dragon, white hair', changed_species)
-        self.assertIn('无服装', changed_species)
+        self.assertIn('no clothing', changed_species)
         self.assertNotIn('ceremonial cloak', changed_species)
 
         app.set_scene_versions(state, scenes[1], {'a': 'dragon'})
@@ -518,18 +518,18 @@ class SceneCompositionTests(unittest.TestCase):
         positive, _ = planner.compose(scene, cards, self.settings, styling=styling)
         self.assertIn('back view, head facing away from the camera', positive)
         self.assertIn('red eyes', positive)
-        self.assertIn('不穿上装', positive)
+        self.assertIn('not wearing a top', positive)
         self.assertIn('coat draped over a chair', positive)
         self.assertNotIn('wool coat', positive)
         self.assertNotIn('leather boots', positive)
-        self.assertNotIn('不穿鞋子', positive)
+        self.assertNotIn('not wearing shoes', positive)
         self.assertEqual(scene['looks']['a']['items'], [coat, boots])
 
         disabled = {**self.settings, 'allow_model_clothing_exclusion': False}
         unfiltered, _ = planner.compose(scene, cards, disabled)
         self.assertIn('wool coat', unfiltered)
         self.assertIn('leather boots', unfiltered)
-        self.assertNotIn('不穿上装', unfiltered)
+        self.assertNotIn('not wearing a top', unfiltered)
         handler = object.__new__(app.Handler)
         handler.edit_scene_prompt({'cards': cards}, scene,
                                   {'manual_wardrobe_adjustments': {'a': {'boot': 'out_of_frame', 'coat': 'visible'}}})
@@ -550,15 +550,15 @@ class SceneCompositionTests(unittest.TestCase):
         positive, _ = planner.compose(scene, cards, self.settings)
         first, second = positive.splitlines()[-2:]
         self.assertIn('red cape, gray trousers', first)
-        self.assertIn('不穿仪式外搭, gray trousers', second)
+        self.assertIn('not wearing 仪式外搭, gray trousers', second)
         self.assertNotIn('red cape', second)
-        self.assertNotIn('不穿仪式外搭', first)
+        self.assertNotIn('not wearing 仪式外搭', first)
 
         scene['plot_items'] = {'b': [{'id': 'replacement', 'kind': 'worn', 'group': 'custom-wrap',
                                       'prompt': 'white cape'}]}
         second = planner.compose(scene, cards, self.settings)[0].splitlines()[-1]
         self.assertIn('white cape', second)
-        self.assertNotIn('不穿仪式外搭', second)
+        self.assertNotIn('not wearing 仪式外搭', second)
 
     def test_excluded_one_piece_describes_each_unworn_half(self):
         cards = {'a': {'name': 'A', 'traits': [], 'colors': self.colors}}
@@ -568,18 +568,18 @@ class SceneCompositionTests(unittest.TestCase):
                  'wardrobe_adjustments': {'a': {'dress': {'state': 'not_worn'}}}}
 
         positive, _ = planner.compose(scene, cards, self.settings)
-        self.assertIn('不穿上装, 不穿下装', positive)
-        self.assertNotIn('不穿连身装', positive)
+        self.assertIn('not wearing a top, not wearing bottoms', positive)
+        self.assertNotIn('not wearing a one-piece outfit', positive)
 
         scene['plot_items'] = {'a': [{'id': 'cape', 'kind': 'worn', 'group': 'top', 'prompt': 'blue cape'}]}
         positive, _ = planner.compose(scene, cards, self.settings)
-        self.assertIn('不穿下装, blue cape', positive)
-        self.assertNotIn('不穿上装', positive)
+        self.assertIn('not wearing bottoms, blue cape', positive)
+        self.assertNotIn('not wearing a top', positive)
 
         scene.pop('plot_items')
         scene['wardrobe_adjustments']['a']['dress']['state'] = 'out_of_frame'
         positive, _ = planner.compose(scene, cards, self.settings)
-        self.assertNotIn('不穿', positive)
+        self.assertNotIn('not wearing', positive)
 
     def test_new_plot_group_is_written_to_the_scene_and_replaces_clashing_clothes(self):
         cards = {'a': {'name': 'A', 'traits': [], 'colors': self.colors}}

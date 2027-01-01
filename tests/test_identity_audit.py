@@ -271,7 +271,7 @@ class IdentityAuditTests(unittest.TestCase):
         row = {**form, 'default_appearance_name': '普通', 'default_appearance_sources': [],
                'appearance_versions': [{**form, 'name': '幼年', 'sources': ['幼年']}]}
         with patch('providers.request', return_value=response({'cards': {'赫宇': row}})):
-            cards = planner.cards_for(self.api, {'赫宇': {'observed_versions': {'幼年': {'evidence': []}}}}, app.DEFAULTS)
+            cards = planner.cards_for(self.api, {'赫宇': {'observed_versions': {'幼年': {'evidence': []}}}}, dict(app.DEFAULTS, translate_features=False))
         self.assertEqual(cards['赫宇']['default_appearance_name'], '幼年')
         self.assertEqual(cards['赫宇']['appearance_version_aliases'], {'幼年': ''})
         self.assertFalse(cards['赫宇']['appearance_versions'])

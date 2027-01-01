@@ -39,7 +39,7 @@ class SceneQuotaTests(unittest.TestCase):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.folder = Path(temp.name)
-        self.settings = dict(app.DEFAULTS, mode='chapter', target=2, group_size=2, api_model='test')
+        self.settings = dict(app.DEFAULTS, translate_features=False, mode='chapter', target=2, group_size=2, api_model='test')
 
     def extract(self, novel, api, *, supplement=False):
         state = {'settings': self.settings}

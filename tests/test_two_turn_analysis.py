@@ -48,7 +48,7 @@ class TwoTurnAnalysis(unittest.TestCase):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.folder = Path(temp.name)
-        self.settings = dict(app.DEFAULTS, mode='chapter', target=1, api_model='test', log_raw_scene_responses=False)
+        self.settings = dict(app.DEFAULTS, translate_features=False, mode='chapter', target=1, api_model='test', log_raw_scene_responses=False)
         self.api = providers.TextAPI(self.settings, '', scene_log_dir=self.folder)
         self.book = {'chapters': [{'title': '旅途', 'paragraphs': [
             {'id': f'c1p{i}', 'text': line} for i, line in enumerate(

@@ -36,6 +36,7 @@ import identities
 import novel_analysis
 import analysis_tree
 import planner
+import prompt_language as lang
 import txt_book
 import scoring_client
 import wardrobe
@@ -60,6 +61,7 @@ DEFAULTS = {'api_url': 'https://api.openai.com/v1', 'api_model': '',
             'unload_comfy': True, 'unload_scorer': True,
             'comfy_url': 'http://127.0.0.1:8188', 'mode': 'book', 'target': 12, 'group_size': 3,
             'candidate_count': 1, 'preferences': '', 'guide': '', 'guide_name': '',
+            'prompt_language': 'prefer_en', 'translate_features': True, 'protected_terms': '',
             'workflow_name': '', 'prompt_skill': None, 'prompt_format': 'danbooru',
             'replace_plot_clothing': True, 'allow_model_clothing_exclusion': True,
             'allow_empty_scenes': True, 'prompt_concurrency_mode': 'auto',
@@ -85,12 +87,12 @@ BATCH_CONCURRENCY_FIELDS = {'identity_audit': 'identity_concurrency', 'character
 IDENTITY_SETTINGS = ('identity_concurrency', 'identities_per_batch')
 REMEMBER_FIELDS = ('hq_enabled', 'hq_url', 'unload_comfy', 'unload_scorer', 'api_url', 'api_model', 'comfy_url', 'mode', 'target', 'group_size', 'candidate_count',
                    'allow_empty_scenes', 'allow_appearance_versions', 'preferences', 'guide', 'guide_name',
-                   'prompt_skill', 'prompt_format',
+                   'prompt_skill', 'prompt_format', 'prompt_language', 'translate_features', 'protected_terms',
                    'replace_plot_clothing', 'allow_model_clothing_exclusion',
                    'workflow', 'workflow_name', *ANALYSIS_SETTINGS, *PROMPT_CONCURRENCY_SETTINGS, *CARD_SETTINGS,
                    *IDENTITY_SETTINGS,
                    *SCENE_OUTPUT_SETTINGS, *planner.AFFIX_FIELDS)
-PERSON_REFERENCE = re.compile(r'(\bPerson[ \t]+)([0-9]+)\b', re.IGNORECASE)
+PERSON_REFERENCE = re.compile(r'(\bPerson[ \t]+|人物[ \t]*)([0-9]+)(?![0-9])', re.IGNORECASE)
 
 
 class TaskCancelled(Exception):
@@ -140,6 +142,9 @@ def read(folder, filename='project.json'):
         raw = path.read_bytes()
         state = json.loads(raw)
         settings = state.get('settings', {})
+        # Projects started before language selection must not acquire paid translation jobs.
+        if state.get('status') != 'imported' and 'api_model' in settings and 'prompt_language' not in settings:
+            settings.update(prompt_language='prefer_en', translate_features=False, protected_terms='')
         if 'context_split_percent' in settings:
             settings['context_split_percent'] = planner.split_percent(settings['context_split_percent'])
         if project_upgrade.required(state):
@@ -267,6 +272,9 @@ def validate_scene_output_settings(settings):
 
 def clean_settings(value):
     settings = project_settings(value)
+    lang.validate_settings(settings)
+    if lang.chinese(settings) and 'positive_prefix' not in value:
+        settings['positive_prefix'] = lang.ZH_PREFIX
     settings['prompt_skill'] = clean_prompt_skill(settings['prompt_skill'])
     settings['prompt_concurrency'] = prompt_concurrency(settings['prompt_concurrency'])
     for field, label in (('card_concurrency', '整理角色卡并发'), ('identity_concurrency', '角色称谓核对并发')):
@@ -973,6 +981,8 @@ def supplement_scenes(folder, state, book, api, stop):
         generated = cards[key]
         if generated.get('form_tree') and existing.get('form_tree'):
             continue
+        if generated.get('language_pairs'):
+            existing['language_pairs'] = {**generated['language_pairs'], **existing.get('language_pairs', {})}
         known = planner.appearance_version_names(existing)
         variants = existing.setdefault('appearance_versions', {})
         remap = {'': ''}
@@ -1123,6 +1133,7 @@ def needs_cast_refresh(scene, cards):
 
 def schedule_scene_redraw(state, scene, *, pending_count=None, rewrite_manual=False):
     scene.pop('vision_job', None)
+    scene.pop('enqueue_after_translation', None)
     scene.pop('recommended', None)
     scene.pop('needs_review', None)
     if rewrite_manual:
@@ -1671,6 +1682,8 @@ def merge_character(state, source, target, target_version=None):
     if target_version is not None and (not isinstance(target_version, str) or
                                        target_version and target_version not in kept.get('appearance_versions', {})):
         raise ValueError('请选择要保留角色已有的目标形态。')
+    if absorbed.get('language_pairs'):
+        kept['language_pairs'] = {**absorbed['language_pairs'], **kept.get('language_pairs', {})}
     kept['aliases'] = list(dict.fromkeys(name for name in
                           [*kept.get('aliases', []), absorbed['name'], *absorbed.get('aliases', [])]
                           if name != kept['name']))
@@ -1743,9 +1756,16 @@ def merge_character(state, source, target, target_version=None):
     del cards[source]
 
 
+def check_language_lock(settings, choices):
+    for field in ('prompt_language', 'translate_features', 'protected_terms'):
+        if field in choices and choices[field] != settings.get(field, DEFAULTS[field]):
+            raise ValueError('项目已启动，不能更改绘图语言、翻译或免翻译关键词。')
+
+
 def apply_prompt_settings(state, choices):
     if not isinstance(choices, dict):
         raise ValueError('提示词设置格式无效。')
+    check_language_lock(state['settings'], choices)
     settings = project_settings(state['settings'])
     if 'prompt_concurrency_mode' in choices:
         settings['prompt_concurrency_mode'] = prompt_concurrency_mode(choices)
@@ -1803,7 +1823,7 @@ def enqueue(state, scene, count):
     settings = state['settings']
     replace_plot_clothing = settings.get('replace_plot_clothing', True)
     allow_exclusion = settings.get('allow_model_clothing_exclusion', True)
-    styling = planner.scene_styling(scene, state['cards'], replace_plot_clothing=replace_plot_clothing,
+    styling = planner.scene_styling(scene, state['cards'], settings=settings, replace_plot_clothing=replace_plot_clothing,
                                     allow_model_clothing_exclusion=allow_exclusion)
     if scene.get('plot_items'):
         scene['plot_items'] = planner.with_temporary_plot_groups(scene['plot_items'], styling)
@@ -1821,6 +1841,9 @@ def enqueue(state, scene, count):
                      'replace_plot_clothing': replace_plot_clothing,
                      'allow_model_clothing_exclusion': allow_exclusion,
                      'card_revision': scene.get('card_revision', 0)}
+        if lang.bilingual(settings):
+            candidate['language_pairs'] = {slot: list(row['pairs'].values())
+                                           for slot, row in styling.items() if row.get('pairs')}
         if forms:
             candidate['cast_forms'] = forms
         if looks:
@@ -2131,7 +2154,7 @@ PREVIEW_VIEWS = {
 }
 
 
-def preview_candidate(settings, card, body):
+def preview_candidate(settings, card, body, *, translate=None):
     view, seed = body.get('view'), body.get('seed')
     if not isinstance(view, str) or view not in PREVIEW_VIEWS:
         raise ValueError('请选择有效的预览角度。')
@@ -2174,6 +2197,18 @@ def preview_candidate(settings, card, body):
                     'plain light background, soft studio lighting')
         negative = ('multiple people, duplicate character, lineup, multiple views, character sheet, '
                     'split screen, cropped head, cropped feet, text')
+    if lang.chinese(settings):
+        direction = {'front': '正面', 'left': '面向画面左侧的正侧面', 'right': '面向画面右侧的正侧面',
+                     'back': '背面，背对镜头，不露脸'}[view]
+        if subject_kind == 'group':
+            positive = f'远景，{direction}，群体完整入镜，自然排列，中性背景，柔和散射光'
+            negative = '孤立个体，多视图，分屏，文字'
+        elif body_framing:
+            positive = f'远景，{direction}，单一主体，全貌完整入镜，轮廓清晰无遮挡，姿势和比例自然，中性背景，柔和散射光'
+            negative = '重复主体，列队，多视图，分屏，轮廓裁切，文字'
+        else:
+            positive = f'单人居中全身像，{direction}，自然站立，双臂自然下垂，人物占画面高度的85%，头部和双脚完整入镜，浅色纯背景，柔和影棚光'
+            negative = '多人，重复角色，列队，多视图，分屏，角色设定表，头部或脚部裁切，文字'
     scene = {
         'cast': [key],
         # Leave people unset so compose appends one appearance without a numbered cast label.
@@ -2182,10 +2217,17 @@ def preview_candidate(settings, card, body):
     }
     if use_wardrobe:
         scene['looks'] = wardrobe.manual_looks(scene, cards, {key: look})
+    elif look == 'none':
+        cards[key]['override']['clothing_policy'] = 'none'
     else:
-        outfit = '无服装' if look == 'none' else wardrobe_import.preview_outfit_text(body.get('outfit'))
-        scene['clothing'] = {key: {'text': outfit}}
-    positive, negative = planner.compose(scene, cards, settings, appearance_first=body_framing)
+        scene['clothing'] = {key: {'text': wardrobe_import.preview_outfit_text(body.get('outfit'))}}
+    if translate and lang.bilingual(settings) and settings['prompt_language'] == 'english_only':
+        values = {**lang.appearance_values(appearance), **lang.scene_values(scene, key)}
+        pairs = cards[key].setdefault('language_pairs', {})
+        missing = lang.pending(values, pairs, settings)
+        if missing:
+            pairs.update(translate(missing))
+    positive, negative = planner.compose(scene, cards, settings, appearance_first=body_framing, preview=True)
     candidate = {'seed': seed, 'positive': positive, 'negative': negative}
     if body_framing:
         candidate['preview_size'] = (1024, 1024)
@@ -2206,7 +2248,7 @@ def select_image(folder, state, scene):
         allow_exclusion = settings.get('allow_model_clothing_exclusion', True)
 
         def expected(replace, exclusion):
-            styling = planner.scene_styling(scene, state['cards'], replace_plot_clothing=replace,
+            styling = planner.scene_styling(scene, state['cards'], settings=settings, replace_plot_clothing=replace,
                                             allow_model_clothing_exclusion=exclusion)
             looks = {key: row['look'] for key, row in styling.items() if row['look'] is not None}
             positive, negative = planner.compose(scene, state['cards'], settings, styling=styling)
@@ -2290,6 +2332,53 @@ def paint_scene(folder, state, comfy, scene, stop):
         select_image(folder, state, scene)
 
 
+def translate_for_render(folder, state, api, stop):
+    settings = state['settings']
+    if not lang.bilingual(settings):
+        return
+    cards = state['cards']
+    scope = state.get('rerender_ids')
+    needed = {}
+    for scene in state['scenes']:
+        if scope is not None and scene['id'] not in scope:
+            continue
+        for slot, key in wardrobe.cast_slots(scene, cards).items():
+            values = needed.setdefault(key, {})
+            known = scene.get('language_pairs', {}).get(slot, {})
+            values.update({s: k for s, k in lang.scene_values(scene, slot).items() if s not in known})
+    batches = []
+    for key, card in cards.items():
+        if scope is not None and key not in needed:
+            continue
+        values = needed.get(key, {})
+        for version in ('', *card.get('appearance_versions', {})):
+            current = planner.card_for_version(card, version)
+            values.update(lang.appearance_values({**current, **(current.get('override') or {})}))
+            values.update(lang.wardrobe_values(current.get('wardrobe', {})))
+        pairs = card.setdefault('language_pairs', {})
+        missing = list(lang.pending(values, pairs, settings).items())
+        for i in range(0, len(missing), 48):
+            batches.append((card, dict(missing[i:i+48])))
+
+    def translate(entry):
+        card, batch = entry
+        return card, lang.translate(api, batch, settings, card['name'])
+
+    if batches:
+        check_cancelled(stop)
+        update(folder, state, 'feature_translation', f'正在翻译角色特征与服装（0 / {len(batches)} 批）')
+        results = parallel_batches(batches, translate, lambda: live_batch_limit(stop, settings, 'card_concurrency'),
+                                   stopped=lambda: stop is not None and stop.is_set())
+        for index, (card, translated) in enumerate(results, 1):
+            card['language_pairs'].update(translated)
+            update(folder, state, 'feature_translation', f'正在翻译角色特征与服装（{index} / {len(batches)} 批）')
+        check_cancelled(stop)
+    for scene in state['scenes']:
+        if count := scene.get('enqueue_after_translation'):
+            enqueue(state, scene, count)
+            scene.pop('enqueue_after_translation')
+
+
 def run(folder, key, stop):
     state = None
     review_ready = False
@@ -2320,6 +2409,7 @@ def run(folder, key, stop):
         comfy.check()
         if operation == 'initial':
             analyze_book(folder, state, book, api, stop)
+        translate_for_render(folder, state, api, stop)
         rerender_ids = state.get('rerender_ids')
         for scene in state['scenes']:
             candidates = [item for item in scene['candidates'] if current_candidate(scene, item)]
@@ -2445,6 +2535,7 @@ def finish_stop(folder, state, pause):
                 if scene['id'] in skipped:
                     scene['skipped'] = True
                 scene.pop('vision_job', None)
+                scene.pop('enqueue_after_translation', None)
                 previous_selection = scene.pop('selection_before_card_redraw', None)
                 if not scene['selected'] and previous_selection:
                     scene['selected'] = previous_selection
@@ -3000,6 +3091,7 @@ class Handler(BaseHTTPRequestHandler):
                         raise ValueError('当前没有可恢复的任务。')
                     connection = body.get('settings', {})
                     settings = dict(state['settings'])
+                    check_language_lock(settings, connection)
                     for name in ('api_url', 'api_model', 'comfy_url', *SCENE_OUTPUT_SETTINGS,
                                  *PROMPT_CONCURRENCY_SETTINGS, *ANALYSIS_SETTINGS, *CARD_SETTINGS, *IDENTITY_SETTINGS):
                         if name in connection:
@@ -3213,6 +3305,18 @@ class Handler(BaseHTTPRequestHandler):
             settings = reusable_settings(previous_settings)
         return self.json_reply(summary(create_project(folder, settings)), 201)
 
+    def cache_pairs(self, folder, person, pairs):
+        # Previews can finish while the user edits other cards. Only merge the source-keyed cache.
+        with LOCK:
+            if folder.name in JOBS:
+                raise ValueError('当前项目正在运行，请等待。')
+            latest = read(folder)
+            cache = latest['cards'][person].setdefault('language_pairs', {})
+            for source, pair in pairs.items():
+                cache.setdefault(source, pair)
+            save(folder, latest)
+            return {source: cache[source] for source in pairs}
+
     def preview_character(self, folder, body):
         with LOCK:
             if folder.name in JOBS:
@@ -3221,7 +3325,22 @@ class Handler(BaseHTTPRequestHandler):
                 return self.json_reply({'error': '项目不存在。'}, 404)
             state = read(folder)
         card = self.wardrobe_card(state, body)
-        candidate = preview_candidate(state['settings'], card, body)
+        settings = state['settings']
+        added = {}
+
+        def translate(values):
+            connection = body.get('settings', {})
+            if not isinstance(connection, dict):
+                raise ValueError('文本 API 连接设置无效。')
+            config = {**settings, **{name: connection[name] for name in ('api_url', 'api_model') if name in connection}}
+            api = TextAPI(clean_settings(config), body.get('key', '').strip() or os.environ.get('OPENAI_API_KEY', ''))
+            pairs = lang.translate(api, values, settings, card['name'])
+            added.update(self.cache_pairs(folder, body['character'], pairs))
+            return added
+
+        candidate = preview_candidate(settings, card, body, translate=translate)
+        if body.get('prepare_only') is True:
+            return self.json_reply({'language_pairs': added})
         comfy = ComfyAPI(state['settings'])
         job = comfy.submit(candidate, 'character-preview', preview=True)
         deadline = time.monotonic() + 1800
@@ -3261,10 +3380,14 @@ class Handler(BaseHTTPRequestHandler):
             if preview:
                 subject_kind = body.get('subject_kind', card.get('subject_kind', 'individual'))
                 result = wardrobe_import.design_preview_outfit(
-                    api, card['name'], appearance, body.get('previous', []), subject_kind=subject_kind)
+                    api, card['name'], appearance, body.get('previous', []), subject_kind=subject_kind,
+                    settings=settings, pairs=card.get('language_pairs', {}))
             else:
                 result = wardrobe_import.generate(api, card['name'], appearance, body.get('wardrobe'),
-                                                  card.get('original_clothes', []), body.get('preferences', ''))
+                                                  card.get('original_clothes', []), body.get('preferences', ''),
+                                                  settings=settings)
+            if result.get('language_pairs'):
+                result['language_pairs'] = self.cache_pairs(folder, body['character'], result['language_pairs'])
         except ProviderError as error:
             if error.status == 401:
                 raise ProviderError(f'文本模型鉴权失败，请检查 API Key 是否与当前 API 地址匹配。{error}', 401) from None
@@ -3518,7 +3641,10 @@ class Handler(BaseHTTPRequestHandler):
                 scene['card_revision'] = scene.get('card_revision', 0) + 1
                 if card_edit and scene['selected']:
                     scene['selection_before_card_redraw'] = scene['selected']
-                enqueue(state, scene, count)
+                if lang.bilingual(state['settings']):
+                    scene['enqueue_after_translation'] = count
+                else:
+                    enqueue(state, scene, count)
         state['operation'] = 'rerender'
         start(folder, state, key)
 

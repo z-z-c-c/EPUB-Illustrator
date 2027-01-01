@@ -564,6 +564,9 @@ def original_items(rows, anchor):
             continue
         item = {'id': uuid.uuid4().hex, 'prompt': prompt.strip(),
                 'source': 'original', 'anchor': anchor}
+        for field in ('prompt_en', 'group_label_en'):
+            if isinstance(row.get(field), str) and row[field].strip():
+                item[field] = row[field].strip()
         if isinstance(row.get('form_id'), str) and row['form_id']:
             item.update(form_id=row['form_id'], original_id=item['id'])
             if row.get('form_ref'):

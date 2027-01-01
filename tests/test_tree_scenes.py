@@ -16,7 +16,7 @@ from test_tree_wardrobe import sample
 
 def fixture():
     state = example()
-    state.update(status='ready', operation='idle', settings=dict(app.DEFAULTS))
+    state.update(status='ready', operation='idle', settings=dict(app.DEFAULTS, translate_features=False))
     card = state['cards']['C']
     card['form_tree'] = sample()
     card['initial_form_tree'] = deepcopy(card['form_tree'])

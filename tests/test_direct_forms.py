@@ -42,7 +42,7 @@ class DirectForms(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.folder = Path(tmp.name)
-        self.settings = dict(app.DEFAULTS, mode='chapter', target=1, analysis_batch_scene_limit=1,
+        self.settings = dict(app.DEFAULTS, translate_features=False, mode='chapter', target=1, analysis_batch_scene_limit=1,
                              api_model='test', log_raw_scene_responses=False)
         self.state = dict(settings=self.settings, cards={}, scenes=[], form_tree_version=1)
         self.api = providers.TextAPI(self.settings, '', scene_log_dir=self.folder)
@@ -120,6 +120,26 @@ class DirectForms(unittest.TestCase):
         self.assertEqual(third['scenes'][0]['cast_versions'], {'Merlin': 'half'})
         self.assertNotIn('form_ranges', str(results))
         self.assertEqual(self.run_book([])[0], results)
+
+    def test_bilingual_analysis_preserves_source_clothing_and_form_overrides(self):
+        self.settings['translate_features'] = True
+        self.book['chapters'] = self.book['chapters'][:1]
+        plan, scene = turns(1, self.first, 'B')
+        plan['observations'][0].update(form_id='B', clothes=[
+            dict(group='top', prompt='绿色外套', prompt_en='green coat')])
+        profile = dict(traits=['雀斑'], colors=dict(hair_color='黑发', eye_color='棕眼', skin_color='棕色皮肤'),
+                       body_form='高挑', form_kind='humanoid', inferred=False, inferred_colors=[])
+        replies = dict(forms=dict(A=profile, B=dict(profile, private_traits=['翅膀'])),
+                       translations={'雀斑': 'freckles', '黑发': 'black hair', '棕眼': 'brown eyes',
+                                     '棕色皮肤': 'tan skin', '高挑': 'tall', '翅膀': 'wings'})
+        _, requests = self.run_book([plan, scene, dict(cards={'king': replies})], cards=True)
+        self.assertIn('prompt_en', str(requests[0]))
+        saved = self.state['cards']['king']
+        self.assertEqual(saved['language_pairs']['绿色外套']['en'], 'green coat')
+        app.translate_for_render(self.folder, self.state, None, None)
+        with patch.object(self.api, 'ask_scene_prompts', return_value={}) as prompts:
+            planner.choose_prompts(self.api, self.state['scenes'], self.book, self.state['cards'], self.settings)
+        self.assertIn('wings', prompts.call_args.args[1]['scenes'][self.state['scenes'][0]['id']]['cast'][0]['fixed_appearance'])
 
     def test_second_turn_revision_to_cards_slots_and_wardrobe(self):
         self.book['chapters'] = self.book['chapters'][:1]

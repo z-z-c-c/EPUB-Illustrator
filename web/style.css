@@ -388,3 +388,14 @@ summary { cursor: pointer; font-weight: 650; }
 .tree-editor .wardrobe-body > .wardrobe-controls :is(select, button) { font-size: 13px; padding: 7px 10px; }
 .tree-editor .wardrobe-body > .hint:empty { display: none; }
 .tree-editor .wardrobe-group > .tree-closet-line { margin: 8px 0; }
+
+.language-settings { display: grid; gap: .55rem; }
+.language-settings .hint { margin: 0; }
+.language-settings details { margin-top: .55rem; }
+.language-settings details > label { margin-top: .6rem; }
+.translation-pending, .translation-note { color: #ae5a09; }
+.translation-pending { background: #fff0d4; border-radius: 3px; }
+.translation-note { display: block; margin-top: .5rem; font-family: inherit; }
+.feature-pairs { margin-block: .6rem; overflow-wrap: anywhere; }
+.feature-pairs strong { display: block; margin-top: .6rem; }
+.feature-pairs p { margin-block: .3rem; }

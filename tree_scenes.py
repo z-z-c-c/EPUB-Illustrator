@@ -287,6 +287,8 @@ def merge(state, source, target):
         raise ValueError(conflict)
     cards = state['cards']
     old, kept = cards[source], deepcopy(cards[target])
+    if old.get('language_pairs'):
+        kept['language_pairs'] = {**old['language_pairs'], **kept.get('language_pairs', {})}
     scenes = [scene for scene in state['scenes'] if source in scene['cast']]
     donor, base = _as_tree(source, old), _as_tree(target, kept)
     graft = _Graft()
@@ -309,7 +311,7 @@ def merge(state, source, target):
             raise ValueError('合并会改变出镜位置，请检查角色数量。')
         mapping = dict(zip(slots, new_slots))
         for field in ('cast_versions', 'cast_form_evidence', 'cast_form_pending', 'cast_form_fallback',
-                      'people', 'looks', 'clothing', 'plot_items', 'hidden_wardrobe', 'wardrobe_adjustments',
+                      'people', 'looks', 'clothing', 'language_pairs', 'plot_items', 'hidden_wardrobe', 'wardrobe_adjustments',
                       'manual_wardrobe_adjustments', 'tree_bindings'):
             if field in scene:
                 patch[field] = {mapping.get(k, k): deepcopy(v) for k, v in scene[field].items()}

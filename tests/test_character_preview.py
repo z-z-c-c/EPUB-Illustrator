@@ -60,9 +60,9 @@ class CharacterPreviewTests(unittest.TestCase):
             with self.subTest(view=view):
                 self.body['view'] = view
                 candidate = self.candidate()
-                self.assertTrue(candidate['positive'].endswith('silver hair, 无服装'))
+                self.assertTrue(candidate['positive'].endswith('silver hair, no clothing'))
                 self.assertNotIn('green shirt', candidate['positive'])
-                self.assertNotIn('无服装', candidate['negative'])
+                self.assertNotIn('no clothing', candidate['negative'])
 
     def test_nonhuman_body_preview_uses_full_silhouette(self):
         self.body['appearance'].update(body_form='drifting cloud with horns', form_kind='nonhumanoid',
@@ -72,7 +72,7 @@ class CharacterPreviewTests(unittest.TestCase):
         positive = candidate['positive']
         self.assertEqual(candidate['preview_size'], (1024, 1024))
         self.assertIn('view from the front', positive)
-        self.assertLess(positive.index('drifting cloud with horns, silver hair, 无服装'),
+        self.assertLess(positive.index('drifting cloud with horns, silver hair, no clothing'),
                         positive.index('full silhouette in frame'))
         self.assertNotIn('reference object', positive)
         self.assertNotIn('both feet', positive)

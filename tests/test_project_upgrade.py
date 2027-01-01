@@ -31,7 +31,7 @@ class ReleaseTests(TestCase):
         for field in ('allow_appearance_versions', 'allow_model_clothing_exclusion', *app.CARD_SETTINGS,
                       *app.IDENTITY_SETTINGS, *app.SCENE_OUTPUT_SETTINGS, 'analysis_batch_scene_limit'):
             settings.pop(field, None)
-        settings.update(hq_enabled=False, api_model='test', target=2, context_window=12000,
+        settings.update(translate_features=False, hq_enabled=False, api_model='test', target=2, context_window=12000,
                         context_split_percent=100, tokens_per_han_char=2)
         state.update(status='paused', stage='planning', operation='analyze')
         self.state = state

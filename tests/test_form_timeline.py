@@ -27,7 +27,7 @@ def scene(anchor, block=None):
 
 class FormTimelineTests(unittest.TestCase):
     def setUp(self):
-        self.settings = dict(app.DEFAULTS, mode='chapter', target=12, allow_appearance_versions=True)
+        self.settings = dict(app.DEFAULTS, translate_features=False, mode='chapter', target=12, allow_appearance_versions=True)
         self.reviews = []
         self.review_prompts = []
         self.transitions = []

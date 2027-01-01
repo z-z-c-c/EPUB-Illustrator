@@ -65,6 +65,8 @@ function wardrobeImportPrompt(name, { traits, tag }, style, closet, defaults) {
   return [
     '为小说角色「' + name + '」设计衣柜单品和套装。',
     style.trim() || '请设计 3 套适合不同场景的服装，每套搭配发型，并给出几件额外可混搭的单品。',
+    project.settings.prompt_language === 'prefer_zh' || project.settings.translate_features
+      ? '用中文填写新组名和服装描述。' : '用英文填写新组名和服装描述，保留下面给出的中文格式和已有组名。',
     '用简洁、具体的可见特征描述发型和服装。只输出下述格式的纯文本，不要加代码围栏、项目符号或解释。',
     '参考下列角色卡和衣柜。保留固定外貌，可以原样复用已有单品，并为新套装使用不同的名称。',
     ...(traits.length ? ['', '固定外貌', ...traits.map((trait) => '- ' + trait)] : []),
@@ -641,7 +643,7 @@ function buildWardrobeEditor(card, defaults, importOptions) {
       const entries = items().map((item) => {
         const option = element('li');
         const selectedHere = item === current;
-        const chooseItem = wardrobeButton(item.prompt, () => choose(item.id));
+        const chooseItem = wardrobeButton(featureLabel(card, item.prompt), () => choose(item.id));
         chooseItem.dataset.piece = item.id;
         chooseItem.title = item.prompt;
         chooseItem.disabled = blocked && !selectedHere;
@@ -950,7 +952,7 @@ function buildWardrobeEditor(card, defaults, importOptions) {
       const heading = element('summary');
       const groupTitle = element('span');
       const drawHeading = () => {
-        groupTitle.textContent = `${group.label || '新互斥组'} · ${items().length} 项`;
+        groupTitle.textContent = `${featureLabel(card, group.label) || '新互斥组'} · ${items().length} 项`;
       };
       drawHeading();
       const force = element('input');
@@ -968,7 +970,7 @@ function buildWardrobeEditor(card, defaults, importOptions) {
       if (custom) {
         const settings = element('div', undefined, 'wardrobe-controls');
         const label = wardrobeField('input', group.label, '组名，例如腰饰', (value) => {
-          group.label = value;
+          group.label = readFeature(label);
           drawHeading();
           for (const control of outfitControls.get(group.id) || []) control.rename();
         });
@@ -980,6 +982,7 @@ function buildWardrobeEditor(card, defaults, importOptions) {
           for (const row of draft.groups) row.conflicts = row.conflicts.filter((id) => id !== group.id);
           drawGroups();
         });
+        setFeatureField(label, card, group.label);
         settings.append(wardrobeLabel('组名', label));
         if (tree) settings.append(tree.tools('group', group.id));
         if (!tree?.saved('group', group.id)) settings.append(remove);
@@ -1028,9 +1031,10 @@ function buildWardrobeEditor(card, defaults, importOptions) {
           if (!row) {
             row = element('div', undefined, 'wardrobe-item');
             const input = wardrobeField('textarea', item.prompt, '', (value) => {
-              item.prompt = value;
+              item.prompt = readFeature(input);
               for (const control of outfitControls.get(group.id) || []) control.refresh();
             });
+            setFeatureField(input, card, item.prompt);
             input.setAttribute('aria-label', (group.label || '自定义组') + '描述');
             row.append(input);
             if (tree) row.append(tree.tools('item', item.id));
@@ -1044,7 +1048,7 @@ function buildWardrobeEditor(card, defaults, importOptions) {
             section.insertBefore(row, addItem);
           }
           const field = row.querySelector('textarea');
-          if (field.value !== item.prompt) field.value = item.prompt;
+          if (readFeature(field) !== item.prompt) setFeatureField(field, card, item.prompt);
           if (item.source !== 'original') row.querySelector('.original-label')?.remove();
         }
       }

@@ -262,6 +262,29 @@ $('scoring-form').addEventListener('submit', event => {
   });
 });
 
+const languageLabels = {prefer_zh: '中英兼容，优先中文', prefer_en: '中英兼容，优先英文', english_only: '纯英文'};
+function syncLanguage(changePrefix = false) {
+  const fields = settingsForm.elements;
+  const mode = fields.prompt_language.value;
+  const zh = mode === 'prefer_zh';
+  const enabled = fields.translate_features.checked;
+  $('translation-options').hidden = zh;
+  $('protected-options').hidden = !enabled;
+  $('language-help').textContent = zh ? 'AI 优先用中文描述，英文输入原样保留，不调用翻译。'
+    : 'AI 使用英文撰写绘图提示词。';
+  const previewRule = mode === 'english_only'
+    ? '预览时先翻译需要的内容，可能额外调用文本模型。'
+    : '角色预览允许中英文混用，不额外调用翻译。';
+  $('translation-help').textContent = enabled
+    ? '特征和服装用中文展示，正式出图前批量翻译修改内容，可能产生费用。' + previewRule
+    : mode === 'english_only' ? '不会自动翻译。请用英文填写绘图内容。' : '用户输入原样用于绘图。';
+  const prefix = fields.positive_prefix;
+  const defaults = ['anime-style illustration.best quality,', '动漫风格插画，最佳画质，'];
+  if (changePrefix && defaults.includes(prefix.value)) prefix.value = defaults[Number(zh)];
+}
+settingsForm.elements.prompt_language.onchange = () => syncLanguage(true);
+settingsForm.elements.translate_features.onchange = () => syncLanguage();
+
 function setup(state) {
   const fields = settingsForm.elements;
   settingsForm.reset();
@@ -270,6 +293,7 @@ function setup(state) {
     if (field?.type === 'checkbox') field.checked = value;
     else if (field && field.type !== 'file') field.value = value;
   }
+  syncLanguage();
   initialScoring.sync();
   showContextWindow(settingsForm, state.settings.context_window, state.settings.context_window_unit);
   syncPromptConcurrency(settingsForm);
@@ -359,7 +383,7 @@ function drawProgress(state) {
     ready: state.stage === 'canceled' ? '重绘已取消' : '已完成批量出图' };
   const stages = { connection: analyzing ? '正在准备分析' : '正在检查 ComfyUI 连接', planning: analyzing ? analysisTitle : '正在准备绘图提示词',
     identity_audit: '正在核对角色称谓', character_cards: '正在整理角色卡',
-    prompting: '正在撰写绘图提示词', drawing: '正在生成候选图', hq: '正在进行美学评分', export: '正在导出 EPUB' };
+    feature_translation: '正在翻译角色特征与服装', prompting: '正在撰写绘图提示词', drawing: '正在生成候选图', hq: '正在进行美学评分', export: '正在导出 EPUB' };
   const active = runningStatuses.includes(state.status);
 
   const canceling = state.status === 'canceling' || cancelRequests.has(state.id);
@@ -569,17 +593,86 @@ function colorNotApplicable(value) {
   return ['不适用', 'not applicable', 'n/a'].includes(value.trim().toLowerCase());
 }
 
+// Show the Chinese wording while keeping untouched source values stable in drafts and IDs.
+function featureLabel(card, source) {
+  return project.settings.translate_features && Object.hasOwn(card.language_pairs || {}, source)
+    ? card.language_pairs[source].zh : source;
+}
+function setFeatureField(field, card, source) {
+  field.value = featureLabel(card, source);
+  field.dataset.source = source;
+  field.dataset.display = field.value;
+  field.title = card.language_pairs?.[source]?.en || '';
+  if (!field.dataset.translationHint) {
+    field.dataset.translationHint = 'true';
+    field.addEventListener('input', () => {
+      field.title = card.language_pairs?.[readFeature(field)]?.en || '';
+    });
+  }
+  return field;
+}
+function readFeature(field) {
+  return field.value === field.dataset.display ? field.dataset.source : field.value.trim();
+}
+
 function readCardEditor(editor) {
-  const traits = Array.from(editor.querySelectorAll('[data-character-trait]'), (field) => field.value.trim()).filter(Boolean);
+  const traits = Array.from(editor.querySelectorAll('[data-character-trait]'), (field) => readFeature(field)).filter(Boolean);
   const tag = editor.querySelector('[data-character-tag]')?.value.trim() ?? '';
   const colors = Object.fromEntries([...editor.querySelectorAll('[data-character-color]')]
-    .map((field) => [field.dataset.characterColor, field.disabled ? field.dataset.inapplicableValue : field.value.trim()]));
+    .map((field) => [field.dataset.characterColor, field.disabled ? field.dataset.inapplicableValue : readFeature(field)]));
   const profile = Object.fromEntries([...editor.querySelectorAll('[data-character-profile]')]
-    .map((field) => [field.dataset.characterProfile, field.value.trim()]));
+    .map((field) => [field.dataset.characterProfile, readFeature(field)]));
   return { traits, tag, colors, ...profile };
 }
 
+function showAppearancePrompt(output, card, appearance) {
+  const {translate_features: bilingual, prompt_language: mode} = project.settings;
+  const pairs = card.language_pairs || {};
+  const zh = mode === 'prefer_zh';
+  const colors = {hair_color: /\bhair\b|头发|发色|[白黑红蓝棕银金灰紫粉绿橙黄]发$/i,
+    eye_color: /\b(?:eyes?|irises)\b|眼睛|瞳[孔色]|[红黑蓝棕金紫绿灰]瞳/i, skin_color: /\b(?:skin|complexion)\b|肤色|皮肤|肌肤/i};
+  const seen = new Set();
+  let pending = 0;
+  output.replaceChildren();
+  function part(source, field, raw = false) {
+    if (!source || (field && colorNotApplicable(source))) return;
+    const pair = bilingual && !raw && Object.hasOwn(pairs, source) ? pairs[source] : null;
+    const waiting = bilingual && !raw && !pair;
+    let value = pair?.en || source;
+    if (waiting) value = '{' + source + '}';
+    else if (field && !colors[field].test(value)) value = (zh ? formColorLabels[field] : field.replace('_', ' ') + ' ') + value;
+    if (seen.has(value) && !card.preserve_trait_repetitions) return;
+    if (seen.size) output.append(', ');
+    seen.add(value);
+    const span = element('span', value);
+    if (pair) span.title = pair.zh;
+    if (waiting) {
+      pending++;
+      span.className = 'translation-pending';
+    }
+    output.append(span);
+  }
+  part(appearance.tag, null, true);
+  part(appearance.body_form);
+  for (const [key, value] of Object.entries(appearance.colors || {})) part(value, key);
+  for (const value of appearance.traits) part(value);
+  if (!seen.size) output.textContent = '还没有填写外貌';
+  if (pending) output.append(element('small', pending + ' 项待翻译，正式绘图前自动处理', 'translation-note'));
+  if (mode === 'english_only' && !bilingual && /[\u3400-\u9fff]/.test(output.textContent) && seen.size)
+    output.append(element('small', '检测到中文，纯英文模式已关闭自动翻译。', 'translation-note'));
+}
+
 function openCharacterPreview(projectId, key, card, editor, cardKey, paused) {
+  const strict = project.settings.prompt_language === 'english_only' && project.settings.translate_features;
+  function applyPairs(result) {
+    if (!result.language_pairs) return;
+    card.language_pairs = {...card.language_pairs, ...result.language_pairs};
+    for (const field of editor.querySelectorAll('[data-translation-hint]')) {
+      const source = readFeature(field);
+      if (Object.hasOwn(result.language_pairs, source)) setFeatureField(field, card, source);
+    }
+    editor.refreshPrompt?.();
+  }
   const closet = editor.readWardrobe();
   const readAppearance = editor.readAppearance || (() => readCardEditor(editor));
   const dialog = element('dialog', undefined, 'panel character-preview');
@@ -630,7 +723,7 @@ function openCharacterPreview(projectId, key, card, editor, cardKey, paused) {
     const items = closet.items.filter(item => item.group === group.id);
     if (!items.length) continue;
     const select = element('select');
-    select.append(new Option('留空', ''), ...items.map(item => new Option(item.prompt, item.id)));
+    select.append(new Option('留空', ''), ...items.map(item => new Option(featureLabel(card, item.prompt), item.id)));
     choices.push(select);
     pieces.append(wardrobeLabel(group.label, select));
   }
@@ -641,7 +734,7 @@ function openCharacterPreview(projectId, key, card, editor, cardKey, paused) {
   controls.append(keyLabel);
   const designs = [];
   function showLook() {
-    keyLabel.hidden = outfit.value !== 'auto';
+    keyLabel.hidden = outfit.value !== 'auto' && !strict;
     const suit = closet.outfits.find(row => row.id === outfit.value);
     pieces.hidden = !!outfit.value;
     countLabel.textContent = outfit.value === 'all' ? '每套组数（1～20）' : '生成组数（1～20）';
@@ -654,11 +747,12 @@ function openCharacterPreview(projectId, key, card, editor, cardKey, paused) {
       return;
     }
     if (outfit.value === 'none') {
-      details.textContent = '在预览提示词中加入「无服装」。';
+      details.textContent = project.settings.prompt_language === 'prefer_zh'
+        ? '在预览提示词中加入「无服装」。' : '在预览提示词中加入「no clothing」。';
       return;
     }
     details.textContent = suit ? closet.items.filter(item => suit.item_ids.includes(item.id))
-      .map(item => item.prompt).join(' · ') : '未选单品时由绘图模型根据角色卡决定着装。';
+      .map(item => featureLabel(card, item.prompt)).join(' · ') : '未选单品时由绘图模型根据角色卡决定着装。';
   }
   outfit.onchange = () => { showLook(); updateTotal(); };
   showLook();
@@ -713,7 +807,7 @@ function openCharacterPreview(projectId, key, card, editor, cardKey, paused) {
     const groups = count.valueAsNumber;
     const plan = previewLooks().flatMap(entry => Array(groups).fill(entry));
     const total = plan.length * requested.length;
-    const textKey = outfit.value === 'auto' ? rememberKey(projectId, apiKey.value) : '';
+    const textKey = strict || outfit.value === 'auto' ? rememberKey(projectId, apiKey.value) : '';
     stopped = false;
     fields.disabled = start.disabled = true;
     stop.hidden = stop.disabled = false;
@@ -732,6 +826,13 @@ function openCharacterPreview(projectId, key, card, editor, cardKey, paused) {
           });
           if (stopped || !dialog.open) break;
           body.outfit = design.outfit;
+          applyPairs(design);
+        } else if (strict) {
+          status.textContent = '正在检查预览所需的英文特征…';
+          const prepared = await http(route(projectId, 'preview-character'), {...body, key: textKey,
+            prepare_only: true, view: requested[0][0], seed: 0, settings: paused ? resumeSettings() : {}});
+          applyPairs(prepared);
+          if (stopped || !dialog.open) break;
         }
         const bits = crypto.getRandomValues(new Uint16Array(3));
         const seed = bits[0] * 2 ** 32 + bits[1] * 65536 + bits[2];
@@ -1100,10 +1201,17 @@ function attachCardWardrobe(key, card, readAppearance, cardKey, paused) {
     preview: (value, wardrobe, resolutions) => http(route(projectId, 'preview-wardrobe'), {
       character: key, text: value, wardrobe, resolutions,
     }),
-    generate: (preferences, keyValue, wardrobe) => http(route(projectId, 'generate-wardrobe'), {
-      character: key, appearance: readAppearance(), wardrobe, preferences, key: rememberKey(projectId, keyValue),
-      settings: paused ? resumeSettings() : {},
-    }),
+    generate: async (preferences, keyValue, wardrobe) => {
+      const result = await http(route(projectId, 'generate-wardrobe'), {
+        character: key, appearance: readAppearance(), wardrobe, preferences, key: rememberKey(projectId, keyValue),
+        settings: paused ? resumeSettings() : {},
+      });
+      if (result.language_pairs && project?.id === projectId) {
+        card.language_pairs = {...card.language_pairs, ...result.language_pairs};
+        project.cards[key].language_pairs = card.language_pairs;
+      }
+      return result;
+    },
   });
 }
 
@@ -1172,28 +1280,28 @@ function drawCardEditor(key, card, allowRedraw) {
   const preview = element('pre');
   function updatePreview() {
     const values = readCardEditor(editor);
-    const visibleColors = Object.values(values.colors).filter((value) => !colorNotApplicable(value));
-    preview.textContent = [values.tag, values.body_form, ...visibleColors, ...values.traits].filter(Boolean).join(', ');
+    showAppearancePrompt(preview, card, values);
+    const marker = project.settings.prompt_language === 'prefer_zh' ? '无服装' : 'no clothing';
     policyHint.textContent = {
       auto: '启用衣柜时按衣柜设置选衣。未启用时优先用原文穿着，缺少依据时自动补衣。',
-      grounded: '使用原文支持的本幕穿戴，或你为这幕指定的搭配。两者都没有时写入「无服装」。',
-      none: '每幕写入「无服装」。手持道具照常处理。',
+      grounded: '使用原文支持的本幕穿戴，或你为这幕指定的搭配。两者都没有时写入「' + marker + '」。',
+      none: '每幕写入「' + marker + '」。手持道具照常处理。',
     }[clothingPolicy.value];
     clear.disabled = !traits.childElementCount;
   }
   function addTrait(value) {
-    return appendTraitRow(traits, value, () => { updatePreview(); add.focus(); });
+    return setFeatureField(appendTraitRow(traits, value, () => { updatePreview(); add.focus(); }), card, value);
   }
   function loadValues(values) {
     if (tag) tag.value = values.tag;
-    bodyForm.value = values.body_form || '';
+    setFeatureField(bodyForm, card, values.body_form || '');
     formKind.value = values.form_kind || 'unknown';
     clothingPolicy.value = values.clothing_policy || 'auto';
     for (const [key, {field, inapplicable, sync}] of colors) {
       const value = values.colors[key] || '';
       inapplicable.checked = colorNotApplicable(value);
       field.dataset.inapplicableValue = inapplicable.checked ? value : '不适用';
-      field.value = inapplicable.checked ? '' : value;
+      setFeatureField(field, card, inapplicable.checked ? '' : value);
       sync();
     }
     traits.replaceChildren();
@@ -1209,6 +1317,7 @@ function drawCardEditor(key, card, allowRedraw) {
     updatePreview();
   });
   reset.addEventListener('click', () => loadValues(card.original_appearance));
+  editor.refreshPrompt = updatePreview;
   editor.addEventListener('input', updatePreview);
 
   const evidence = element('details');
@@ -1295,7 +1404,7 @@ function formRelativeTo(group, version, shared) {
   return change;
 }
 
-function drawFormAppearance(shared, change, onChange, singleForm) {
+function drawFormAppearance(shared, change, onChange, singleForm, card) {
   const child = change.parent !== undefined;
   const panel = element('section', undefined, 'card-shared-fields');
   const colors = element('div', undefined, 'field-row');
@@ -1322,17 +1431,17 @@ function drawFormAppearance(shared, change, onChange, singleForm) {
     const choice = {key, mode, input, body, previousMode: mode.value, custom: mode.value === 'override' ? value : undefined,
       absentValue: absent ? value : '不适用'};
     mode.addEventListener('change', () => {
-      if (choice.previousMode === 'inherit' && mode.value === 'override') choice.custom = input.value;
+      if (choice.previousMode === 'inherit' && mode.value === 'override') choice.custom = readFeature(input);
       choice.previousMode = mode.value;
       fill(choice);
       onChange();
     });
     input.addEventListener('input', () => {
       if (mode.value === 'inherit') {
-        if (body) shared.body_form = input.value.trim();
-        else shared.colors[key] = input.value.trim();
+        if (body) shared.body_form = readFeature(input);
+        else shared.colors[key] = readFeature(input);
       } else {
-        choice.custom = input.value;
+        choice.custom = readFeature(input);
       }
       onChange();
     });
@@ -1353,7 +1462,7 @@ function drawFormAppearance(shared, change, onChange, singleForm) {
     if (mode.value === 'override' && choice.custom === undefined) {
       choice.custom = notApplicable ? '' : current || '';
     }
-    input.value = usingShared ? (notApplicable ? '' : current || '') : mode.value === 'override' ? choice.custom : '';
+    setFeatureField(input, card, usingShared ? (notApplicable ? '' : current || '') : mode.value === 'override' ? choice.custom : '');
     input.placeholder = input.disabled || (usingShared && notApplicable) ? '不适用' : '';
   }
 
@@ -1369,6 +1478,7 @@ function drawFormAppearance(shared, change, onChange, singleForm) {
     });
     const check = element('input');
     check.type = 'checkbox';
+    setFeatureField(field, card, text);
     check.checked = originalHidden.has(id);
     check.addEventListener('change', onChange);
     const option = element('label', undefined, 'form-trait-applicability');
@@ -1388,6 +1498,7 @@ function drawFormAppearance(shared, change, onChange, singleForm) {
   const addExtraButton = wardrobeButton(singleForm ? '添加特征' : '添加独有特征', () => addExtra('').focus());
   function addExtra(value, id = wardrobeId()) {
     const field = appendTraitRow(extra, value, () => { onChange(); addExtraButton.focus(); });
+    setFeatureField(field, card, value);
     field.dataset.traitId = id;
     return field;
   }
@@ -1395,7 +1506,7 @@ function drawFormAppearance(shared, change, onChange, singleForm) {
 
   function readShared() {
     return {...shared, traits: [...sharedRows].flatMap(([id, {field}]) => {
-      const text = field.value.trim();
+      const text = readFeature(field);
       return text ? [{id, text}] : [];
     })};
   }
@@ -1413,7 +1524,7 @@ function drawFormAppearance(shared, change, onChange, singleForm) {
     if (hiddenTraits.length) values.hidden_traits = hiddenTraits;
     const fields = [...extra.querySelectorAll('[data-character-trait]')].filter(field => field.value.trim());
     if (fields.length) {
-      values.traits = fields.map(field => field.value.trim());
+      values.traits = fields.map(readFeature);
       values.trait_ids = fields.map(field => field.dataset.traitId);
     }
     if (child) values.parent = change.parent;
@@ -1576,8 +1687,7 @@ function drawGroupedCardEditor(key, card, allowRedraw) {
   function updatePreview() {
     if (!appearanceEditor) return;
     const appearance = readAppearance();
-    const colors = Object.values(appearance.colors).filter(value => !colorNotApplicable(value));
-    preview.textContent = [appearance.tag, appearance.body_form, ...colors, ...appearance.traits].filter(Boolean).join(', ');
+    showAppearancePrompt(preview, card, appearance);
   }
   function saveDraft() {
     const current = group();
@@ -1672,7 +1782,7 @@ function drawGroupedCardEditor(key, card, allowRedraw) {
       drawForm();
     });
     appearanceEditor = drawFormAppearance(inheritedBase(group(), version), form, updatePreview,
-      Object.keys(names).length === 1);
+      Object.keys(names).length === 1, card);
     policy = clothingPolicySelect(form.clothing_policy);
     clothing = attachCardWardrobe(key, {...card, wardrobe: form.wardrobe}, readAppearance, apiKey, paused);
     const copyButtons = [];
@@ -1765,6 +1875,7 @@ function drawGroupedCardEditor(key, card, allowRedraw) {
     drawForm();
   }
   groupName.addEventListener('input', () => { groupTabs.querySelector('[aria-selected="true"]').textContent = groupName.value; });
+  editor.refreshPrompt = updatePreview;
   tag.addEventListener('input', updatePreview);
   editor.readAppearance = readAppearance;
   editor.readSubjectKind = () => subjectKind.value;
@@ -2027,6 +2138,15 @@ function drawScene(scene) {
           info.append(element('p', `${name}　${item.prompt}（${plotStatus(item)}）`, 'hint'));
         }
       }
+      if (Object.keys(candidate.language_pairs || {}).length) {
+        const pairs = element('details', undefined, 'feature-pairs');
+        pairs.append(element('summary', '中文特征与造型对照'));
+        for (const [slot, rows] of Object.entries(candidate.language_pairs)) {
+          pairs.append(element('strong', candidateCards[slot]?.name || slot));
+          for (const pair of rows) pairs.append(element('p', pair.zh + '　·　' + pair.en));
+        }
+        info.append(pairs);
+      }
       info.addEventListener('toggle', () => {
         if (!info.open || info.querySelector('pre')) return;
         info.append(element('p', '正向', 'hint'), element('pre', candidate.positive),
@@ -2153,8 +2273,7 @@ function drawScene(scene) {
         (card.subject_kind === 'group' ? ' · 群体' : '');
       preview.hidden = !card.form_tree;
       if (card.form_tree) {
-        preview.textContent = [p.tag, p.body_form, ...Object.values(p.colors).filter(v => !colorNotApplicable(v)),
-          ...p.traits].filter(Boolean).join(', ');
+        showAppearancePrompt(preview, card, p);
       }
       free.hidden = !!card.wardrobe?.enabled || p.clothing_policy === 'none';
       if (free.hidden) clothingInputs.delete(key);
@@ -2587,6 +2706,7 @@ settingsForm.addEventListener('submit', (event) => {
           settings[field + '_name'] = '';
         }
       }
+      if (settings.prompt_language === 'prefer_zh') settings.translate_features = false;
       settings.prompt_skill = await readPromptSkill(settingsForm, settings.prompt_skill);
       const key = rememberKey(id, $('initial-key').value);
       const info = await http(route(id, 'start'), { settings, key });
@@ -2803,6 +2923,8 @@ $('edit-prompt-settings').addEventListener('click', () => {
   setSceneOutputFields(form, project.settings);
   setPromptConcurrency(form, project.settings);
   form.elements.replace_plot_clothing.checked = project.settings.replace_plot_clothing;
+  $('locked-language').textContent = '绘图模型语言 · ' + languageLabels[project.settings.prompt_language] +
+    (project.settings.translate_features ? ' · 中文展示与自动翻译' : '') + '（已锁定）';
   form.elements.allow_model_clothing_exclusion.checked = project.settings.allow_model_clothing_exclusion;
   resetPromptSkill(form, project.settings.prompt_skill);
   $('prompt-settings-feedback').textContent = '';
