@@ -28,10 +28,6 @@ def validate_settings(settings):
         raise ValueError('绘图模型语言或翻译设置无效。')
     if chinese(settings):
         settings['translate_features'] = False
-    terms = settings['protected_terms']
-    if not isinstance(terms, str) or len(terms) > 4000:
-        raise ValueError('免翻译关键词须为 4000 字以内的文字。')
-    settings['protected_terms'] = terms.strip()
 
 
 def rules(settings, stage):
@@ -81,21 +77,14 @@ def no_clothing(settings):
     return '无服装' if chinese(settings) else 'no clothing'
 
 
-def terms(settings):
-    return sorted({x.strip() for x in settings.get('protected_terms', '').splitlines() if x.strip()},
-                  key=len, reverse=True)
-
-
-def mask(text, settings):
-    protected = terms(settings)
-    pattern = re.compile('|'.join([*map(re.escape, protected), TECH.pattern])) if protected else TECH
+def mask(text):
     tokens = []
 
     def replace(match):
         tokens.append(match[0])
         return f'__KEEP{len(tokens)}__'
 
-    return pattern.sub(replace, text), tokens
+    return TECH.sub(replace, text), tokens
 
 
 def restore(text, tokens, english=False):
@@ -187,7 +176,7 @@ def translation_request(values, settings):
     entries, lookup = {}, {}
     for i, (text, kind) in enumerate(values.items()):
         key = f't{i}'
-        masked, tokens = mask(text, settings)
+        masked, tokens = mask(text)
         entries[key] = {'text': masked, 'kind': kind}
         lookup[key] = text, tokens
 

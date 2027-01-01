@@ -68,7 +68,7 @@
           <option value="none">关闭（none）</option>
           <option value="low">低（low）</option>
           <option value="medium">中（medium）</option>
-          <option value="high">高（high）</option>
+          <option value="high" selected>高（high）</option>
           <option value="max">最高（max）</option>
         </select></label>
         <label>撰写提示词并发<select name="prompt_concurrency_mode">
@@ -251,11 +251,6 @@
             <div id="translation-options">
               <label class="plot-replacement"><input type="checkbox" name="translate_features" checked>中文展示与自动翻译</label>
               <p class="hint" id="translation-help"></p>
-              <details id="protected-options">
-                <summary>免翻译关键词（可选）</summary>
-                <label>每行一个，区分大小写<textarea name="protected_terms" maxlength="4000" rows="3" placeholder="填写需要原样保留的 LoRA 触发词"></textarea></label>
-                <p class="hint">人物标签、LoRA 引用、权重及工作流变量会自动保留。</p>
-              </details>
             </div>
             <p class="hint">开始分析后，本项目的语言和翻译设置将锁定。</p>
           </div>
@@ -273,7 +268,9 @@
           <h2>模型连接</h2>
           <section class="model-settings-group" aria-labelledby="text-model-heading">
             <h3 id="text-model-heading">文本模型</h3>
-            <label>文本 API 地址<input name="api_url" type="url" placeholder="https://api.openai.com/v1" required></label>
+            <div class="field-row text-api-row">
+              <label>文本 API 地址<input name="api_url" type="url" placeholder="https://api.openai.com/v1" required></label>
+            </div>
             <div class="field-row">
               <label>文本模型 ID<input name="api_model" type="text" placeholder="服务商提供的 model ID" required></label>
               <label>API Key <span class="muted">按需填写</span><input id="initial-key" type="password" autocomplete="off" spellcheck="false"></label>
@@ -331,9 +328,11 @@
       <p id="job-count" class="hint"></p>
       <p id="job-connection" class="hint" role="status" hidden></p>
       <form id="resume-form" hidden>
+        <div class="field-row text-api-row">
+          <label>文本 API 地址<input id="resume-url" type="url" required></label>
+        </div>
         <div class="field-row">
           <label>API Key <span class="muted">按需重新填写</span><input id="resume-key" type="password" autocomplete="off" spellcheck="false"></label>
-          <label>文本 API 地址<input id="resume-url" type="url" required></label>
           <label>文本模型 ID<input id="resume-model" type="text" required></label>
           <label>本地 ComfyUI 地址<input id="resume-comfy" type="url" required></label>
         </div>

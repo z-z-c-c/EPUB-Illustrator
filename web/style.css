@@ -52,6 +52,8 @@ h3 { font-size: 17px; }
 .field-row { display: flex; flex-wrap: wrap; gap: 12px; }
 #chapter-preview-titles { max-height: 14rem; overflow: auto; overflow-wrap: anywhere; margin-block: 8px 0; padding-inline-start: 28px; }
 .field-row > label { flex: 1 1 115px; min-width: 0; }
+.text-api-row > label:first-child { flex: 3 1 200px; }
+.text-api-row > label:last-child { flex: 1 1 135px; }
 .context-size { flex: 1 1 145px; min-width: 0; display: flex; flex-direction: column; justify-content: space-between; }
 .context-controls { display: grid; grid-template-columns: minmax(0, 1fr) 4rem; gap: 8px; font-size: 14px; font-weight: 650; }
 .form-section label, #resume-form label, .edit-prompts label, #card-review label { display: block; font-size: 14px; font-weight: 650; }

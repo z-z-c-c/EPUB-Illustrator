@@ -42,7 +42,8 @@ import scoring_client
 import wardrobe
 import wardrobe_import
 from providers import (
-    DEFAULT_LOG_RAW_SCENE_RESPONSES, DEFAULT_MANUAL_PROMPT_CONCURRENCY, MAX_PROMPT_CONCURRENCY,
+    DEFAULT_LOG_RAW_SCENE_RESPONSES, DEFAULT_MANUAL_PROMPT_CONCURRENCY, DEFAULT_REASONING_EFFORT,
+    MAX_PROMPT_CONCURRENCY,
     SCENE_ERROR_LOG, SCENE_RESPONSE_LOG, ANALYSIS_USAGE_LOG,
     SCENE_OUTPUT_BASE_TOKENS, SCENE_OUTPUT_TOKENS_PER_SCENE,
     ComfyAPI, ProviderError, ScenePromptError, TextAPI, base_url, parallel_batches, prompt_concurrency_mode, prompt_text,
@@ -56,12 +57,12 @@ WORKER = ThreadPoolExecutor(max_workers=1)
 LOCK = threading.RLock()
 JOBS = {}
 PROJECT_DELETIONS = set()
-DEFAULTS = {'api_url': 'https://api.openai.com/v1', 'api_model': '', 'reasoning_effort': '',
+DEFAULTS = {'api_url': 'https://api.openai.com/v1', 'api_model': '', 'reasoning_effort': DEFAULT_REASONING_EFFORT,
             'hq_enabled': True, 'hq_url': scoring_client.DEFAULT_URL,
             'unload_comfy': True, 'unload_scorer': True,
             'comfy_url': 'http://127.0.0.1:8188', 'mode': 'book', 'target': 12, 'group_size': 3,
             'candidate_count': 1, 'preferences': '', 'guide': '', 'guide_name': '',
-            'prompt_language': 'prefer_en', 'translate_features': True, 'protected_terms': '',
+            'prompt_language': 'prefer_en', 'translate_features': True,
             'workflow_name': '', 'prompt_skill': None, 'prompt_format': 'danbooru',
             'replace_plot_clothing': True, 'allow_model_clothing_exclusion': True,
             'allow_empty_scenes': True, 'prompt_concurrency_mode': 'auto',
@@ -88,7 +89,7 @@ IDENTITY_SETTINGS = ('identity_concurrency', 'identities_per_batch')
 TEXT_API_SETTINGS = ('api_url', 'api_model', 'reasoning_effort')
 REMEMBER_FIELDS = ('hq_enabled', 'hq_url', 'unload_comfy', 'unload_scorer', *TEXT_API_SETTINGS, 'comfy_url', 'mode', 'target', 'group_size', 'candidate_count',
                    'allow_empty_scenes', 'allow_appearance_versions', 'preferences', 'guide', 'guide_name',
-                   'prompt_skill', 'prompt_format', 'prompt_language', 'translate_features', 'protected_terms',
+                   'prompt_skill', 'prompt_format', 'prompt_language', 'translate_features',
                    'replace_plot_clothing', 'allow_model_clothing_exclusion',
                    'workflow', 'workflow_name', *ANALYSIS_SETTINGS, *PROMPT_CONCURRENCY_SETTINGS, *CARD_SETTINGS,
                    *IDENTITY_SETTINGS,
@@ -145,7 +146,7 @@ def read(folder, filename='project.json'):
         settings = state.get('settings', {})
         # Projects started before language selection must not acquire paid translation jobs.
         if state.get('status') != 'imported' and 'api_model' in settings and 'prompt_language' not in settings:
-            settings.update(prompt_language='prefer_en', translate_features=False, protected_terms='')
+            settings.update(prompt_language='prefer_en', translate_features=False)
         if 'context_split_percent' in settings:
             settings['context_split_percent'] = planner.split_percent(settings['context_split_percent'])
         if project_upgrade.required(state):
@@ -1764,9 +1765,9 @@ def merge_character(state, source, target, target_version=None):
 
 
 def check_language_lock(settings, choices):
-    for field in ('prompt_language', 'translate_features', 'protected_terms'):
+    for field in ('prompt_language', 'translate_features'):
         if field in choices and choices[field] != settings.get(field, DEFAULTS[field]):
-            raise ValueError('项目已启动，不能更改绘图语言、翻译或免翻译关键词。')
+            raise ValueError('项目已启动，不能更改绘图语言或自动翻译设置。')
 
 
 def apply_prompt_settings(state, choices):

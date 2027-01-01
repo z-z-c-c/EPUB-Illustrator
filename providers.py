@@ -29,6 +29,7 @@ IDENTITY_ATTEMPTS = 3
 SCENE_ERROR_LOG = 'text-api-errors.jsonl'
 SCENE_RESPONSE_LOG = 'text-api-responses.jsonl'
 ANALYSIS_USAGE_LOG = 'analysis-usage.jsonl'
+DEFAULT_REASONING_EFFORT = 'high'
 DEFAULT_LOG_RAW_SCENE_RESPONSES = True
 
 
@@ -448,7 +449,7 @@ class TextAPI:
         self.url = url if url.endswith('/chat/completions') else url + '/chat/completions'
         self.local = urlsplit(url).hostname in {'127.0.0.1', 'localhost', '::1'}
         self.model = settings['api_model']
-        self.reasoning_effort = settings.get('reasoning_effort', '')
+        self.reasoning_effort = settings.get('reasoning_effort', DEFAULT_REASONING_EFFORT)
         self.key = key
         self.json_mode = True
         self.token_field = 'max_tokens'

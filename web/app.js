@@ -21,8 +21,12 @@ for (const id of ['initial-prompt-fields', 'project-prompt-fields']) {
   $(id).append(fields);
 }
 const promptRequestFields = $('prompt-request-fields').content;
-$('initial-prompt-request-fields').append(promptRequestFields.cloneNode(true));
-$('resume-prompt-request-fields').append(promptRequestFields.cloneNode(true));
+for (const id of ['initial-prompt-request-fields', 'resume-prompt-request-fields']) {
+  const fields = promptRequestFields.cloneNode(true);
+  const effort = fields.querySelector('[name="reasoning_effort"]').closest('label');
+  $(id).closest('form').querySelector('.text-api-row').append(effort);
+  $(id).append(fields);
+}
 $('project-prompt-fields').querySelector('[name="prompt_format"]').closest('label')
   .after(promptRequestFields.cloneNode(true));
 for (const form of [settingsForm, $('prompt-settings-form'), $('resume-form'), $('concurrency-form')]) {
@@ -269,7 +273,6 @@ function syncLanguage(changePrefix = false) {
   const zh = mode === 'prefer_zh';
   const enabled = fields.translate_features.checked;
   $('translation-options').hidden = zh;
-  $('protected-options').hidden = !enabled;
   $('language-help').textContent = zh ? 'AI 优先用中文描述，英文输入原样保留，不调用翻译。'
     : 'AI 使用英文撰写绘图提示词。';
   const previewRule = mode === 'english_only'

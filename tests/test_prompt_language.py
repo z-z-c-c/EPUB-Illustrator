@@ -34,17 +34,17 @@ class LanguageTests(unittest.TestCase):
         zh = app.clean_settings(dict(api_model='test', prompt_language='prefer_zh'))
         self.assertFalse(zh['translate_features'])
         self.assertEqual(zh['positive_prefix'], lang.ZH_PREFIX)
-        for invalid in [dict(prompt_language='automatic'), dict(translate_features=1), dict(protected_terms=[])]:
+        for invalid in [dict(prompt_language='automatic'), dict(translate_features=1)]:
             with self.assertRaises(ValueError):
                 app.clean_settings({**settings, **invalid})
-        for change in [dict(prompt_language='english_only'), dict(translate_features=False), dict(protected_terms='tag')]:
+        for change in [dict(prompt_language='english_only'), dict(translate_features=False)]:
             with self.assertRaises(ValueError):
                 app.apply_prompt_settings(self.state, change)
         self.assertEqual(self.settings, settings)
 
     def test_old_project_never_opts_into_translation(self):
         self.state['status'] = 'ready'
-        for field in ('prompt_language', 'translate_features', 'protected_terms'):
+        for field in ('prompt_language', 'translate_features'):
             del self.settings[field]
         app.save(self.folder, self.state)
         self.assertFalse(app.read(self.folder)['settings']['translate_features'])
@@ -149,7 +149,11 @@ class LanguageTests(unittest.TestCase):
         source = '(银发:1.2) <lora:abc:1> $' + '{var} my_trigger BREAK'
         data, validate = lang.translation_request({source: 'trait'}, self.settings)
         masked = data['translate']['t0']['text']
-        self.assertNotIn('my_trigger', masked)
+        self.assertIn('my_trigger', masked)  # Legacy keyword settings are ignored.
+        self.assertNotIn('<lora:', masked)
+        self.assertNotIn(':1.2', masked)
+        self.assertNotIn('${var}', masked)
+        self.assertNotIn('BREAK', masked)
         result = validate(dict(translations={'t0': dict(zh=masked, en=masked.replace('银发', 'silver hair'))}))
         self.assertEqual(result[source]['en'], source.replace('银发', 'silver hair'))
         for bad in [{}, {'t0': dict(zh=masked, en=masked)}, {'t0': dict(zh=masked, en='silver hair')}]:
