@@ -253,7 +253,7 @@ def design_preview_outfit(api, name, appearance, previous, *, subject_kind='indi
             raise ValueError('与已有套装重复，请更换主要款式和配色。')
         result_pairs = validate_pairs(result) if missing else {}
         if lang.bilingual(settings):
-            result_pairs.update(lang.generated({text: result.get('outfit_en')}))
+            result_pairs.update(lang.generated({text: result.get('outfit_en')}, settings=settings))
             return {'outfit': text, 'language_pairs': result_pairs}
         return {'outfit': text}
 
@@ -299,7 +299,7 @@ def generate(api, name, appearance, draft, originals, preferences, *, settings=N
         text = value['text'].strip()
         result = {'text': text, 'preview': preview(text, draft, originals, {})}
         if lang.bilingual(settings):
-            pairs = lang.generated(value.get('translations'))
+            pairs = lang.generated(value.get('translations'), settings=settings)
             required = {item['prompt'] for item in result['preview']['items']}
             required.update(group['name'] for group in result['preview']['groups'])
             if required - pairs.keys():

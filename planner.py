@@ -1475,8 +1475,8 @@ def cards_for(api, entries, settings, *, batch_number=None, batch_total=None, su
         if lang.bilingual(settings):
             for key, card in cards.items():
                 pairs = card.setdefault('language_pairs', {})
-                pairs.update(lang.item_pairs(card.get('original_clothes', [])))
-                pairs.update(lang.generated(value['cards'][key].get('translations')))
+                pairs.update(lang.item_pairs(card.get('original_clothes', []), settings=settings))
+                pairs.update(lang.generated(value['cards'][key].get('translations'), settings=settings))
                 for version in ('', *card.get('appearance_versions', {})):
                     current = card_for_version(card, version)
                     missing = lang.appearance_values(current.get('override') or current).keys() - pairs.keys()
@@ -2402,6 +2402,12 @@ def choose_prompts(api, scenes, book, cards, settings):
         try:
             prompt = {field: prompt_text(row[field]) for field in ('positive', 'negative')}
             prompt['people'] = cast_directions(people, cast, require_camera=True)
+            if settings.get('prompt_language') == 'english_only':
+                for field in ('positive', 'negative'):
+                    lang.check_english(prompt[field])
+                for person in prompt['people'].values():
+                    for text in (person['position'], person['action'], *person['props']):
+                        lang.check_english(text)
         except (KeyError, ValueError) as error:
             raise ValueError(f'prompts.{scene_id}: {error}') from None
         if len(cast) > 1 and any(
@@ -2424,7 +2430,7 @@ def choose_prompts(api, scenes, book, cards, settings):
                 except ValueError as error:
                     raise ValueError(f'prompts.{scene_id}.people.{key}.plot_items: {error}') from None
         prompt['plot_items'] = plot
-        if lang.bilingual(settings):
+        if lang.bilingual(settings) or settings.get('prompt_language') == 'english_only':
             translations = dict(scene_by_id[scene_id].get('language_pairs', {}))
             for slot in cast:
                 generated_items = []
@@ -2432,9 +2438,19 @@ def choose_prompts(api, scenes, book, cards, settings):
                     generated_items.extend(people[slot].get('clothing') or [])
                 if slot not in scene_plots[scene_id] or scene_id in refresh_plots:
                     generated_items.extend(people[slot].get('plot_items') or [])
-                translations[slot] = {**translations.get(slot, {}),
-                                      **lang.item_pairs(generated_items, required=True)}
-            prompt['language_pairs'] = translations
+                try:
+                    if lang.bilingual(settings):
+                        translations[slot] = {**translations.get(slot, {}),
+                                              **lang.item_pairs(generated_items, required=True, settings=settings)}
+                    else:
+                        for item in generated_items:
+                            for field in ('prompt', 'group_label'):
+                                if item.get(field):
+                                    lang.check_english(item[field])
+                except ValueError as error:
+                    raise ValueError(f'prompts.{scene_id}.people.{slot}: {error}') from None
+            if lang.bilingual(settings):
+                prompt['language_pairs'] = translations
         for key in missing_clothing[scene_id]:
             card = card_for_scene(scene_by_id[scene_id], key, slots[key], cards)
             definitions = wardrobe.groups(card.get('wardrobe', {}))
@@ -2527,7 +2543,7 @@ def choose_prompts(api, scenes, book, cards, settings):
             'use their exact IDs and respect group exclusivity. Leave occupied and conflicting groups to plot_items. '
             'First use clothes the source '
             'shows this person wearing in this moment. Nearby original items are supporting clues, not necessarily worn in this scene. '
-            'Determine the base clothing independently for each scene. '
+            'Determine base clothing separately for unrelated time blocks. '
             'For grounded clothing_policy, only return wear explicitly supported for this moment. Include anchor '
             'and a short exact quote on each clothing item. Match wardrobe_reference when useful. Use [] when '
             'unsupported. An evidenced worn item needing a new group can go in plot_items even if it is not plot-essential. '
@@ -2623,6 +2639,9 @@ def choose_prompts(api, scenes, book, cards, settings):
         'and action consistent with the scene. Do not drop, replace or move cast members off-screen. '
         'A request may contain multiple time blocks. Use time_block to recognize continuous story time; '
         'scenes with different block IDs or a null time_block have no implied continuity. '
+        'Within a shared time_block keep each recurring character’s base outfit, colors and wardrobe IDs '
+        'consistent unless a clothing change is supported by the story, assigned form or user selections. '
+        'A change of camera angle or visibility alone does not change the outfit. '
         'Follow any supported visual_context location, story time and lighting. Unknown fields are not story facts. '
         'Write shared positive text about environment, shot size and lighting. Put person-specific camera angles '
         'only in people. Return camera_view (body relative to camera) and head_view (head relative to camera) '

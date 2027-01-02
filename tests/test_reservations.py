@@ -170,6 +170,41 @@ class PromptOutputTests(unittest.TestCase):
         self.assertEqual(set(result), set(scenes))
         self.assertEqual([call.args[1]['max_tokens'] for call in send.call_args_list], [16384, 12288, 24576])
 
+    def test_retry_rewrites_only_incomplete_time_blocks_and_unrelated_failures(self):
+        scenes = {key: {'time_block': block} for key, block in
+                  [('a', 't1'), ('b', 't1'), ('c', 't2'), ('d', None), ('e', None)]}
+        replies = [{'a': 'old', 'b': 'invalid', 'c': 'saved', 'd': 'independent'},
+                   {'a': 'new', 'b': 'matching', 'e': 'retried'}]
+
+        def validate(key, value):
+            if value == 'invalid':
+                raise ValueError('invalid clothing')
+            return value
+
+        responses = [{'choices': [{'message': {'content': json.dumps({'prompts': row})}}]} for row in replies]
+        with patch('providers.request', side_effect=responses) as send:
+            result = self.api.ask_scene_prompts('test', {'scenes': scenes}, validate)
+        self.assertEqual(result, dict(a='new', b='matching', c='saved', d='independent', e='retried'))
+        retry = send.call_args_list[1].args[1]['messages']
+        self.assertEqual([m['role'] for m in retry], ['system', 'user'])
+        payload = json.loads(retry[1]['content'])
+        self.assertEqual(list(payload['scenes']), ['a', 'b', 'e'])
+        self.assertIn('invalid clothing', payload['retry_errors'])
+        self.assertEqual(send.call_args_list[1].args[1]['max_tokens'], 16384)
+
+    def test_incomplete_block_never_combines_attempts_or_leaks_partial_results(self):
+        scenes = {'a': {'time_block': 't1'}, 'b': {'time_block': 't1'}, 's': {'time_block': 't2'}}
+        responses = [{'choices': [{'message': {'content': json.dumps({'prompts': row})}}]}
+                     for row in [{'a': 'first', 's': 'saved'}, {'b': 'second'}, {'a': 'third'}]]
+        for last in (responses[-1], providers.ProviderError('HTTP 502', 502)):
+            with patch('providers.request', side_effect=[*responses[:2], last]) as send:
+                with self.assertRaises(providers.ScenePromptError) as caught:
+                    self.api.ask_scene_prompts('test', {'scenes': scenes}, lambda _, value: value)
+            self.assertEqual(caught.exception.results, {'s': 'saved'})
+            self.assertEqual(caught.exception.scene_ids, ['a', 'b'])
+            for call in send.call_args_list[1:]:
+                self.assertEqual(list(json.loads(call.args[1]['messages'][1]['content'])['scenes']), ['a', 'b'])
+
     def test_custom_base_and_per_scene_limit_double_after_each_truncation(self):
         api = providers.TextAPI({'api_url': 'https://example.invalid', 'api_model': 'test',
                                  'scene_output_base_tokens': 512, 'scene_output_tokens_per_scene': 3072}, '')

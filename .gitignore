@@ -1,4 +1,5 @@
 /data/
+/分发版/
 __pycache__/
 *.py[cod]
 .env

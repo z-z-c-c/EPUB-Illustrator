@@ -791,6 +791,15 @@ class TextAPI:
                         accepted[scene_id] = validate_scene(scene_id, prompts[scene_id])
                     except (ValueError, KeyError, TypeError, AttributeError, IndexError) as error:
                         errors.append(str(error))
+            # A time block shares wardrobe choices. Commit it only from one complete response.
+            failed_blocks = {scene['time_block'] for key, scene in pending.items()
+                             if key not in accepted and scene.get('time_block')}
+            retry_together = [key for key in accepted if pending[key].get('time_block') in failed_blocks]
+            if retry_together:
+                for key in retry_together:
+                    del accepted[key]
+                errors.append('Rewrite these scenes together with their failed time-block peers for consistent '
+                              'clothing: ' + ', '.join(retry_together))
             failure = ValueError('\n'.join(errors)) if errors else None
             self.record_response(batch, attempt, response, parsed, json_mode, failure, accepted=accepted,
                                  failure_stage='validation' if parsed is not None else 'completion_json',

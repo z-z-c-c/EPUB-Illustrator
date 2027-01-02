@@ -160,6 +160,58 @@ class LanguageTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 validate(dict(translations=bad))
 
+    def test_visible_lettering_in_english_translations(self):
+        source = '刻有“接引”的金色令牌'
+        strict = dict(self.settings, prompt_language='english_only')
+        for text in ['gold token engraved "接引"', 'gold token with 接引 characters', 'gold token marked 「接引」']:
+            for settings in (self.settings, strict):
+                _, validate = lang.translation_request({source: 'item'}, settings)
+                response = dict(translations={'t0': dict(zh=source, en=text)})
+                if settings is strict:
+                    with self.assertRaises(ValueError):
+                        validate(response)
+                else:
+                    self.assertEqual(validate(response)[source]['en'], text)
+        for invalid in ['金色令牌', 'gold 令牌 engraved "接引"', '"金色令牌"']:
+            with self.assertRaises(ValueError):
+                lang.generated({source: invalid}, settings=self.settings)
+
+    def test_scene_lettering_modes_and_citations(self):
+        book = dict(chapters=[dict(title='书', paragraphs=[dict(id='c1p1', text='举起接引令牌')])])
+        item = dict(kind='held', prompt='刻有“接引”的令牌', prompt_en='token engraved "接引"',
+                    anchor='c1p1', quote='接引令牌')
+        actor = dict(position='left', action='waves', props=[], wardrobe_adjustments={},
+                     camera_view='front view', head_view='front view', clothing=[], plot_items=[item])
+        row = dict(positive='room', negative='blur', people={'a': actor})
+        api = Mock()
+        api.ask_scene_prompts.side_effect = lambda system, payload, validate: validate('s', row)
+
+        def draft():
+            return planner.choose_prompts(api, [self.scene], book, {'a': self.card}, self.settings)
+
+        result = draft()
+        self.assertIn('Preserve Chinese inscriptions', api.ask_scene_prompts.call_args.args[0])
+        self.assertIn('token engraved "接引"', planner.compose({**self.scene, **result}, {'a': self.card},
+                                                             self.settings)[0])
+        self.settings['prompt_language'] = 'english_only'
+        with self.assertRaises(ValueError):
+            draft()
+        self.assertIn('Use English only', api.ask_scene_prompts.call_args.args[0])
+        item['prompt_en'] = 'token engraved "Welcome"'
+        self.assertEqual(draft()['plot_items']['a'][0]['quote'], '接引令牌')
+        for target, field, value in [(row, 'positive', 'sign "接引"'), (row, 'negative', '模糊'),
+                                     (actor, 'action', 'shows 接引'), (actor, 'props', ['令牌'])]:
+            with patch.dict(target, {field: value}), self.assertRaises(ValueError):
+                draft()
+        self.settings['translate_features'] = False
+        with self.assertRaises(ValueError):
+            draft()
+        item['prompt'] = item.pop('prompt_en')
+        self.assertEqual(draft()['plot_items']['a'][0]['quote'], '接引令牌')
+        self.settings['prompt_language'] = 'prefer_zh'
+        item['prompt'] = '刻有“接引”的令牌'
+        self.assertEqual(draft()['plot_items']['a'][0]['prompt'], item['prompt'])
+
     def test_scene_pairs_and_chinese_composition(self):
         class SceneAPI:
             def ask_scene_prompts(self, system, payload, validate):
